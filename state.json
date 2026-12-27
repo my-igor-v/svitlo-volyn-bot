@@ -2115,6 +2115,13 @@
     0,
     0
   ],
+  "_restore_reminders": {
+    "2026-12-27T18:00": {
+      "status": "sent",
+      "delivery_method": "SENT_TEXT",
+      "at": "2026-12-27T17:46:38.055502+02:00"
+    }
+  },
   "_viber": {
     "_emergency": false,
     "2026-12-09": [
@@ -3183,6 +3190,13 @@
       0,
       0,
       0
-    ]
+    ],
+    "_restore_reminders": {
+      "2026-12-27T18:00": {
+        "status": "sent",
+        "delivery_method": "SENT_TEXT",
+        "at": "2026-12-27T17:46:37.959785+02:00"
+      }
+    }
   }
 }
