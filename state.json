@@ -1398,7 +1398,13 @@
     0,
     0
   ],
-  "_reminders": {},
+  "_reminders": {
+    "2026-12-27T14:30": {
+      "status": "sent",
+      "delivery_method": "SENT_TEXT",
+      "at": "2026-12-27T14:16:43.599175+02:00"
+    }
+  },
   "_schedule_publications": {
     "2026-12-26": {
       "sent_at": "2026-12-25T21:24:35.988025+02:00",
@@ -2461,7 +2467,13 @@
       0,
       0
     ],
-    "_reminders": {},
+    "_reminders": {
+      "2026-12-27T14:30": {
+        "status": "sent",
+        "delivery_method": "SENT_TEXT",
+        "at": "2026-12-27T14:16:43.498717+02:00"
+      }
+    },
     "_schedule_publications": {
       "2026-12-26": {
         "sent_at": "2026-12-25T21:24:35.995879+02:00",
