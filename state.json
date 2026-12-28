@@ -1468,6 +1468,11 @@
     "2026-12-28T08:30": {
       "status": "suppressed",
       "at": "2026-12-28T08:16:52.635309+02:00"
+    },
+    "2026-12-28T15:00": {
+      "status": "sent",
+      "delivery_method": "SENT_TEXT",
+      "at": "2026-12-28T14:51:00.877530+02:00"
     }
   },
   "_schedule_publications": {
@@ -2242,12 +2247,13 @@
     1,
     1
   ],
-  "_delivery_pending": {
-    "start:2026-12-28T15:00": {
-      "version": "2026-12-28T15:00",
-      "attempts": 1,
-      "next": 1798462181.649754,
-      "expires": 1798462800.0
+  "_delivery_pending": {},
+  "_platform_watchdog": {
+    "telegram": {
+      "updated": 1798462260.900694,
+      "since": 1798462001.676952,
+      "via": "github",
+      "recovering": false
     }
   },
   "_viber": {
@@ -3395,15 +3401,5 @@
       1,
       1
     ]
-  },
-  "_platform_watchdog": {
-    "telegram": {
-      "issue": "network",
-      "since": 1798462001.676952,
-      "failures": 1,
-      "updated": 1798462001.676952,
-      "checked": 1798462001.676952,
-      "cycle": 52297928234
-    }
   }
 }
