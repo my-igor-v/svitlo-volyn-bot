@@ -1478,6 +1478,11 @@
       "status": "sent",
       "delivery_method": "SENT_TEXT",
       "at": "2026-12-28T15:46:37.598488+02:00"
+    },
+    "2026-12-28T17:00": {
+      "status": "sent",
+      "delivery_method": "SENT_TEXT",
+      "at": "2026-12-28T16:46:54.198318+02:00"
     }
   },
   "_schedule_publications": {
@@ -2636,6 +2641,11 @@
         "status": "sent",
         "delivery_method": "SENT_TEXT",
         "at": "2026-12-28T15:46:37.477511+02:00"
+      },
+      "2026-12-28T17:00": {
+        "status": "sent",
+        "delivery_method": "SENT_TEXT",
+        "at": "2026-12-28T16:46:53.935094+02:00"
       }
     },
     "_schedule_publications": {
