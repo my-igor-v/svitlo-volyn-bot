@@ -167,7 +167,7 @@ class Router:
         return True
 
 
-def observe(router, group, peer, observations, tokens, cycle):
+def observe(router, group, peer, observations, tokens, cycle, *, record_only=False):
     """One observation per platform per run. Only Telegram API health is shared."""
     policy = router.policy
     state = policy.root
@@ -179,7 +179,7 @@ def observe(router, group, peer, observations, tokens, cycle):
         platform = key.split("_")[0]
         channel = key.endswith("_channel")
         outcome = observations.get(platform)
-        if not enabled[platform] or outcome == "isolated":
+        if not enabled[platform] or outcome == "isolated" or (record_only and not outcome):
             continue
         previous = records.get(key, {})
         if key == "telegram":
@@ -197,7 +197,7 @@ def observe(router, group, peer, observations, tokens, cycle):
 
         if not outcome and not record:
             continue
-        if (not outcome and not channel and record.get("issue") in ("network", "token", "config", "rate")
+        if (not record_only and not outcome and not channel and record.get("issue") in ("network", "token", "config", "rate")
                 and observations.get(platform) != "channel_config"):
             limited = state if platform == "telegram" else state.get("_viber", {})
             until = limited.get("_delivery_limits", {}).get(platform, 0)
@@ -246,7 +246,7 @@ def observe(router, group, peer, observations, tokens, cycle):
             due = retry["attempts"] == 1 and now >= retry["next"]
         if issue and not due and "alerted" in record:
             diagnostic(f"{label}: інцидент триває ({ISSUES[issue]})")
-        if due:
+        if due and not record_only:
             diagnostic(text, "error" if issue else "notice")
             preferred = ("viber" if key == "telegram" else "telegram") if issue else record.get("via", "telegram")
             delivered = router.notify(text, event, record["since"], preferred)

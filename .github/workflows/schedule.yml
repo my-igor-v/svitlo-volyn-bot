@@ -52,6 +52,9 @@ jobs:
     # Один runner, один запит до Лапки та два незалежні кроки.
     # Внутрішній бюджет черги 120 с, аварійний ліміт кроку 3 хв.
     timeout-minutes: 12
+    env:
+      REMINDER_EARLY_WAIT_ENABLED: ${{ vars.REMINDER_EARLY_WAIT_ENABLED || 'false' }}
+      RUN_GROUP: ${{ inputs.group }}
     steps: &schedule_steps
       - name: Start job clock
         run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
@@ -139,6 +142,23 @@ jobs:
           GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
           RUN_MODE: ${{ inputs.mode || 'normal' }}
         run: bash .github/run-group.sh 5.1
+      - name: Finish early reminders
+        if: ${{ !cancelled() && github.job == 'publish' && steps.history.outputs.production == 'true' && steps.history.outputs.ready == 'true' && env.REMINDER_EARLY_WAIT_ENABLED == 'true' && (inputs.mode == 'normal' || inputs.mode == '') }}
+        timeout-minutes: 2
+        env:
+          RUN_MODE: normal
+          LAPKA_SNAPSHOT_FILE: ${{ runner.temp }}/lapka-region.json
+          GROUP_5_1_ENABLED: ${{ vars.GROUP_5_1_ENABLED }}
+          TELEGRAM_ENABLED: ${{ vars.TELEGRAM_ENABLED || 'true' }}
+          VIBER_ENABLED: ${{ vars.VIBER_ENABLED || 'true' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID_5_1: ${{ secrets.TELEGRAM_CHAT_ID_5_1 }}
+          VIBER_CHANNEL_TOKEN: ${{ secrets.VIBER_CHANNEL_TOKEN }}
+          VIBER_SENDER_ID: ${{ secrets.VIBER_SENDER_ID }}
+          VIBER_CHANNEL_TOKEN_5_1: ${{ secrets.VIBER_CHANNEL_TOKEN_5_1 }}
+          VIBER_SENDER_ID_5_1: ${{ secrets.VIBER_SENDER_ID_5_1 }}
+          VIBER_TEST_CHANNEL_TOKEN: ${{ secrets.VIBER_TEST_CHANNEL_TOKEN }}
+        run: timeout --kill-after=3s 105s python -u reminder_timing.py
       - name: Prepare publication backup
         id: backup
         if: ${{ always() && steps.history.outputs.production == 'true' && steps.history.outputs.ready == 'true' }}

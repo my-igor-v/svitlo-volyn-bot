@@ -181,6 +181,9 @@ class Policy:
             try:
                 result = send()
             except DeliveryError as exc:
+                if exc.result == Result.SKIPPED:
+                    # No HTTP attempt was made. Preserve any earlier UNKNOWN.
+                    raise
                 error = exc
             except Exception as exc:
                 error = DeliveryError(type(exc).__name__, Result.UNKNOWN)

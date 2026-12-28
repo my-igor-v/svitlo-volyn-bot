@@ -1,6 +1,7 @@
 
 import requests
 from copy import deepcopy
+from dataclasses import dataclass
 from threading import Event, Lock
 from state_storage import StateError, read_state, save_checkpoint
 from delivery_worker import direct, run_platforms
@@ -618,7 +619,10 @@ def send_telegram_photo(message, token, chat_id, slots, *, source=None, dual_pre
         print(f"Запит sendPhoto: {perf_counter()-started:.3f} с")
 
 
-def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=None, parse_mode=None):
+def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=None, parse_mode=None,
+                  deadline=None):
+    if isinstance(message, ReminderSpec):
+        message = message.render(telegram_html=parse_mode == "HTML")
     payload = {"chat_id": chat_id, "text": message}
     if parse_mode is not None:
         payload["parse_mode"] = parse_mode
@@ -630,15 +634,27 @@ def send_telegram(message, token, chat_id=CHANNEL, *, source=None, reply_markup=
             parse_mode="HTML",
             link_preview_options={"is_disabled": True}
         )
-    post("tg", f"https://api.telegram.org/bot{token}/sendMessage", json=payload, timeout=30)
+    post("tg", f"https://api.telegram.org/bot{token}/sendMessage", json=payload,
+         timeout=text_timeout(deadline))
     return Result.SENT_TEXT
 
 
-def send_viber(message, token, sender_id):
+def text_timeout(deadline):
+    if deadline is None:
+        return 30
+    remaining = deadline - monotonic()
+    if remaining <= 1:
+        raise DeliveryError("insufficient time for POST", Result.DEFERRED)
+    return min(30, remaining - 1)
+
+
+def send_viber(message, token, sender_id, *, deadline=None):
+    if isinstance(message, ReminderSpec):
+        message = message.render()
     post("vb", "https://chatapi.viber.com/pa/post",
          headers={"X-Viber-Auth-Token": token},
          json={"auth_token": token, "from": sender_id, "type": "text", "text": message},
-         timeout=30)
+         timeout=text_timeout(deadline))
     return Result.SENT_TEXT
 
 
@@ -709,14 +725,21 @@ def send_viber_photo(message, token, sender_id, slots, images_token, *, test=Fal
 
 
 def publish(message, sender, *, on_result=None, policy=None, history=None, event=None, version=None, until=None):
-    print(message)
+    if not isinstance(message, ReminderSpec):
+        print(message)
     if sender is None:
         print("Тестовий режим. Повідомлення не надіслано.")
         return False
     try:
         result = (policy.run(history, event, version, lambda: sender(message), until=until)
                   if policy else sender(message))
-    except (DeliveryError, StateError):
+    except DeliveryError as error:
+        if isinstance(message, ReminderSpec) and error.result == Result.SKIPPED:
+            reason = "too_early" if error.reason == "too_early" else "expired"
+            print(f"[REMINDER] group={message.group} platform={message.platform} event={event} skip={reason}")
+            return False
+        raise
+    except StateError:
         raise
     except Exception as error:
         # Transport exceptions can include the request URL and credentials.
@@ -759,6 +782,35 @@ def create_restore_reminder(minutes, end, *, telegram_html=False):
         f"✅ {minutes} хв до увімкнення\n"
         f"🕒 За графіком: {time}"
     )
+
+
+@dataclass(frozen=True)
+class ReminderSpec:
+    """Pass event data across spawn, leaving the clock in the sending process."""
+    kind: str
+    event_timestamp: float
+    start: int
+    end: int
+    group: str
+    platform: str
+
+    def render(self, *, telegram_html=False):
+        now = datetime.now(KYIV)
+        seconds = self.event_timestamp - now.timestamp()
+        minutes = ceil(seconds / 60)
+        event = datetime.fromtimestamp(self.event_timestamp, KYIV)
+        target = datetime.fromtimestamp(self.event_timestamp - REMINDER_MINUTES * 60, KYIV)
+        reason = "expired" if seconds <= 0 else "too_early" if seconds > REMINDER_MINUTES * 60 else None
+        print(f"[REMINDER] group={self.group} platform={self.platform} kind={self.kind} "
+              f"event={event.isoformat()} target={target.isoformat()} "
+              f"attempt={now.isoformat()} remaining_s={seconds:.6f} minutes={minutes} "
+              f"offset_s={now.timestamp()-target.timestamp():+.3f}"
+              + (f" skip={reason}" if reason else ""), flush=True)
+        if reason:
+            raise DeliveryError(reason, Result.SKIPPED)
+        if self.kind == "start":
+            return create_reminder(minutes, self.start, self.end)
+        return create_restore_reminder(minutes, self.end % 1440, telegram_html=telegram_html)
 
 
 def prune_reminder_history(history, now):
@@ -907,7 +959,8 @@ def recently_published(history, date_key, start, now):
     )
 
 
-def check_reminders(schedules, history, sender, persist, now=None):
+def check_reminders(schedules, history, sender, persist, now=None, *, group=DEFAULT_GROUP, platform="Telegram",
+                    early=None):
     """Send at most one reminder per outage start, independently per channel."""
     # schedules contains only newly verified official schedules for this run.
     for date_key, slots in sorted(schedules.items()):
@@ -918,7 +971,8 @@ def check_reminders(schedules, history, sender, persist, now=None):
                 date.year, date.month, date.day, tzinfo=KYIV
             ) + timedelta(minutes=start)
             seconds = (starts_at.timestamp() - current.timestamp())
-            if not 0 < seconds <= REMINDER_MINUTES * 60:
+            ahead = seconds - REMINDER_MINUTES * 60
+            if seconds <= 0 or ahead > (60 if early is not None else 0):
                 continue
 
             if start == 0:
@@ -934,6 +988,10 @@ def check_reminders(schedules, history, sender, persist, now=None):
                 print(f"Нагадування {key}: вже оброблено")
                 continue
 
+            if ahead > 0:
+                early.append(("start", starts_at.timestamp(), current.timestamp()))
+                continue
+
             if recently_published(history, date_key, start, current):
                 print(f"Нагадування {key}: пропущено — графік опубліковано за останні 30 хв")
                 if sender is not None:
@@ -947,7 +1005,8 @@ def check_reminders(schedules, history, sender, persist, now=None):
                     persist()
                 continue
 
-            message = create_reminder(ceil(seconds / 60), start, end)
+            message = (ReminderSpec("start", starts_at.timestamp(), start, end, group, platform)
+                       if sender is not None else create_reminder(ceil(seconds / 60), start, end))
             delivery = []
             if publish(message, sender, on_result=delivery.append, policy=getattr(persist, "policy", None),
                        history=history, event=f"start:{key}", version=key, until=starts_at.timestamp()):
@@ -961,7 +1020,8 @@ def check_reminders(schedules, history, sender, persist, now=None):
                 persist()
 
 
-def check_restore_reminders(schedules, history, sender, persist, now=None, *, telegram_html=False):
+def check_restore_reminders(schedules, history, sender, persist, now=None, *, telegram_html=False,
+                            group=DEFAULT_GROUP, platform="Telegram", early=None):
     """Remind once per verified outage end, separately for each channel."""
     for date_key, slots in sorted(schedules.items()):
         date = datetime.fromisoformat(date_key).date()
@@ -971,7 +1031,8 @@ def check_restore_reminders(schedules, history, sender, persist, now=None, *, te
             starts_at = midnight + timedelta(minutes=start)
             ends_at = midnight + timedelta(minutes=end)
             seconds = ends_at.timestamp() - current.timestamp()
-            if current.timestamp() < starts_at.timestamp() or not 0 < seconds <= REMINDER_MINUTES * 60:
+            ahead = seconds - REMINDER_MINUTES * 60
+            if current.timestamp() < starts_at.timestamp() or seconds <= 0 or ahead > (60 if early is not None else 0):
                 continue
 
             if end == 1440:
@@ -988,9 +1049,13 @@ def check_restore_reminders(schedules, history, sender, persist, now=None, *, te
                 print(f"Нагадування про увімкнення {key}: вже надіслано")
                 continue
 
-            message = create_restore_reminder(
-                ceil(seconds / 60), end % 1440, telegram_html=telegram_html
-            )
+            if ahead > 0:
+                early.append(("restore", ends_at.timestamp(), current.timestamp()))
+                continue
+
+            message = (ReminderSpec("restore", ends_at.timestamp(), start, end, group, platform)
+                       if sender is not None else create_restore_reminder(
+                           ceil(seconds / 60), end % 1440, telegram_html=telegram_html))
             delivery = []
             if publish(message, sender, on_result=delivery.append, policy=getattr(persist, "policy", None),
                        history=history, event=f"restore:{key}", version=key, until=ends_at.timestamp()):
@@ -1703,6 +1768,11 @@ def run_group(started):
 
         schedules.append((day, date, key, chosen, slots, display_updated))
 
+    early = {}
+    if (mode == "normal" and not test_mode and not dry_run and lapka_expiry is not None
+            and os.getenv("REMINDER_EARLY_WAIT_ENABLED", "").lower() == "true"):
+        early = {name: [] for name in names}
+
     def process_channel(name, history, sender, persist, dispatch):
         policy = getattr(persist, "policy", None)
         if policy:
@@ -1867,7 +1937,8 @@ def run_group(started):
                     if dates:
                         policy.source_expiry["midnight"] = min(dates)
                 try:
-                    check_reminders(fresh, history, sender, persist)
+                    check_reminders(fresh, history, sender, persist, group=group, platform=name,
+                                    early=early.get(name))
                 except (RuntimeError, ValueError) as error:
                     errors.append(f"{name}: нагадування: {error}")
 
@@ -1882,7 +1953,7 @@ def run_group(started):
                 try:
                     check_restore_reminders(
                         fresh, history, restore_sender, persist,
-                        telegram_html=html
+                        telegram_html=html, group=group, platform=name, early=early.get(name)
                     )
                 except (RuntimeError, ValueError) as error:
                     errors.append(f"{name}: нагадування про увімкнення: {error}")
@@ -2002,6 +2073,13 @@ def run_group(started):
                            or status == "ok" else "warning")
             if errors:
                 diagnostic(f"Група {group}: помилок {len(errors)}. Деталі у журналі запуску.", "error")
+
+    if any(early.values()) and not write_failed.is_set():
+        try:
+            from reminder_timing import stage
+            stage(group, early, policies, state, reminder_schedules, official_expiry, lapka_expiry, deadline)
+        except Exception as error:
+            print(f"[EARLY] group={group} skip=stage_{type(error).__name__}")
 
     received = len(schedules)
     expected = 1 if mode in ("today", "tomorrow") else 2
