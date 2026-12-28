@@ -871,6 +871,11 @@
       "status": "sent",
       "delivery_method": "SENT_TEXT",
       "at": "2026-12-28T11:16:41.055382+02:00"
+    },
+    "2026-12-28T18:30": {
+      "status": "sent",
+      "delivery_method": "SENT_TEXT",
+      "at": "2026-12-28T18:16:08.521942+02:00"
     }
   },
   "_restore_reminders": {
@@ -1414,6 +1419,11 @@
         "status": "sent",
         "delivery_method": "SENT_TEXT",
         "at": "2026-12-28T11:16:39.738351+02:00"
+      },
+      "2026-12-28T18:30": {
+        "status": "sent",
+        "delivery_method": "SENT_TEXT",
+        "at": "2026-12-28T18:16:08.242327+02:00"
       }
     },
     "_restore_reminders": {
