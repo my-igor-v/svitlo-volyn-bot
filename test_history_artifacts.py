@@ -14,21 +14,22 @@ from state_sync import SyncError, production_context
 
 
 def context():
-    return dict(GITHUB_REPOSITORY="owner/repo", GITHUB_REPOSITORY_ID="77", GITHUB_RUN_ID="123",
+    return dict(GITHUB_REPOSITORY="owner/repo", GITHUB_REPOSITORY_ID="77", GITHUB_RUN_ID="123", GITHUB_RUN_NUMBER="123",
                 GITHUB_SHA="a"*40, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=h.BRANCH,
                 GITHUB_WORKFLOW_REF="owner/repo/"+h.WORKFLOW+"@"+h.BRANCH,
                 RUN_MODE="normal", GITHUB_RUN_ATTEMPT="1")
 
 
 def run_info():
-    return dict(id=122, run_attempt=1, head_branch="main", head_sha="a"*40, event="workflow_dispatch",
+    return dict(id=122, run_number=122, workflow_id=42, run_attempt=1,
+                created_at="2026-12-29T08:20:00Z", updated_at="2026-12-29T08:20:45Z", head_branch="main", head_sha="a"*40, event="workflow_dispatch",
                 path=h.WORKFLOW, status="completed", conclusion="failure",
                 display_title="history-v1 refs/heads/main normal",
                 head_repository={"id": 77}, repository={"id": 77})
 
 
 def current_run():
-    return dict(run_info(), id=123, status="in_progress")
+    return dict(run_info(), id=123, run_number=123, status="in_progress", conclusion=None)
 
 
 def archive(files):
@@ -45,18 +46,44 @@ def metadata(raw):
                 head_branch="main", repository_id=77, head_repository_id=77))
 
 
-def api_for(raw):
-    steps = ["Check publication history", "Check electricity schedules | 3.1", "Prepare publication backup", "Upload publication backup"]
+def page(*runs):
+    return {"total_count": len(runs), "workflow_runs": list(runs)}
+
+
+def jobs_for(run, result="backup"):
+    delivered = result in ("saved", "backup")
+    steps = [h.CHECK, *h.GROUPS, h.EARLY, h.PREPARE, h.UPLOAD, h.SAVE]
+    values = ["success"] * len(steps) if delivered else ["failure"] + ["skipped"] * 6
+    if result == "backup":
+        values[-1] = "failure"
+    if result == "restored":
+        values[0] = "success"
+    job = dict(name="publish", run_id=run["id"], head_sha=run["head_sha"], run_attempt=1,
+               status="completed", conclusion="failure" if result in ("backup", "skip") else "success",
+               started_at=run["created_at"], completed_at=run["updated_at"],
+               steps=[dict(name=n, status="completed", conclusion=v) for n, v in zip(steps, values)])
+    others = [dict(job, name=name, conclusion="skipped", steps=[]) for name in ("test", "regression")]
+    return {"total_count": 3, "jobs": [job, *others]}
+
+
+def artifacts(*items):
+    return {"total_count": len(items), "artifacts": list(items)}
+
+
+def api_for(raw, sha="a"*40):
+    run = dict(run_info(), head_sha=sha)
+    item = metadata(raw)
+    item["workflow_run"]["head_sha"] = sha
     api = Mock()
-    api.get.side_effect = [{"workflow_runs": [current_run(), run_info()]},
-                           {"jobs": [{"name": "publish", "steps": [
-                               {"name": n, "conclusion": "success"} for n in steps]}]},
-                           {"artifacts": [metadata(raw)]}]
+    api.get.side_effect = [page(dict(current_run(), head_sha=sha), run), jobs_for(run), artifacts(item)]
     api.download.return_value = raw
     return api
 
 
 class Guards(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(h, "sleep"))
+
     def test_all_nonproduction_modes_and_branches(self):
         workflow = (Path(__file__).parent / h.WORKFLOW).read_text(encoding="utf8")
         modes = re.findall(r"^          - (test-.*|check)$", workflow, re.M)
@@ -76,13 +103,14 @@ class Guards(unittest.TestCase):
                     h.prepare(sync, None, env)
                 self.assertFalse(api.mock_calls or sync.mock_calls)
 
-    def test_clean_run_single_request(self):
+    def test_clean_run_checks_saved_job(self):
         api = Mock()
         test = dict(run_info(), display_title="history-v1 refs/heads/main test-both")
-        api.get.return_value = {"workflow_runs": [current_run(), test, dict(run_info(), conclusion="success")]}
+        saved = dict(run_info(), id=121, run_number=121, conclusion="success")
+        api.get.side_effect = [page(current_run(), test, saved), jobs_for(saved, "saved")]
         sync = Mock()
         self.assertFalse(h.recover(sync, api, context()))
-        api.get.assert_called_once()
+        self.assertEqual(api.get.call_count, 2)
         api.download.assert_not_called()
         sync.run.assert_not_called()
 
@@ -93,11 +121,11 @@ class Guards(unittest.TestCase):
                 sync.oid.return_value = h.LEGACY_WORKFLOW_REVISION
                 legacy = dict(run_info(), display_title="Svitlo Volyn", conclusion="success",
                               head_sha="b"*40)
-                runs = [current_run()] + [dict(legacy, id=10000-i) for i in range(count)]
-                api.get.side_effect = [{"workflow_runs": runs[i:i+100]} for i in range(0, len(runs), 100)]
+                runs = [current_run()] + [dict(legacy, id=10000-i, run_number=122-i) for i in range(count)]
+                api.get.side_effect = [{"workflow_runs": runs[i:i+100], "total_count": len(runs)} for i in range(0, len(runs), 100)]
                 self.assertFalse(h.recover(sync, api, context()))
                 api.get.assert_called_once()
-                sync.git.assert_called_once_with("merge-base", "--is-ancestor", "b"*40, "a"*40)
+                sync.git.assert_called_with("merge-base", "--is-ancestor", "b"*40, "a"*40)
                 sync.oid.assert_called_once_with("log", "-1", "--format=%H", "b"*40, "--", h.WORKFLOW)
                 sync.run.assert_not_called()
 
@@ -109,7 +137,7 @@ class Guards(unittest.TestCase):
             with self.subTest(changes=changes):
                 api, sync = Mock(), Mock()
                 sync.oid.return_value = "f"*40  # different revision, including a later revert
-                api.get.return_value = {"workflow_runs": [current_run(), {**legacy, **changes}]}
+                api.get.return_value = page(current_run(), {**legacy, **changes})
                 with self.assertRaises(SyncError):
                     h.recover(sync, api, context())
                 sync.run.assert_not_called()
@@ -121,17 +149,18 @@ class Guards(unittest.TestCase):
     def test_no_boundary_at_page_limit(self):
         api = Mock()
         test = dict(run_info(), display_title="history-v1 refs/heads/main check")
-        api.get.side_effect = [{"workflow_runs": [current_run()] + [test]*99}] + [
-            {"workflow_runs": [test]*100} for _ in range(4)]
-        with self.assertRaises(SyncError):
-            h.recover(Mock(), api, context())
+        runs = [dict(current_run(), run_number=501)] + [
+            dict(test, id=1000+n, run_number=n) for n in range(500, 0, -1)]
+        api.get.side_effect = [dict(total_count=501, workflow_runs=runs[i:i+100]) for i in range(0, 500, 100)]
+        with self.assertRaisesRegex(SyncError, "PAGE_LIMIT"):
+            h.recover(Mock(), api, dict(context(), GITHUB_RUN_NUMBER="501"))
         self.assertEqual(api.get.call_count, 5)
 
     def test_unsaved_first_run_precedes_legacy_boundary(self):
         api, sync = api_for(b""), Mock()
         runs, jobs = api.get(), api.get()
-        runs["workflow_runs"].append(dict(run_info(), display_title="Svitlo Volyn", conclusion="success"))
-        api.get.side_effect = [runs, jobs, {"artifacts": []}]
+        runs = page(*runs["workflow_runs"], dict(run_info(), id=121, run_number=121, updated_at="2026-12-29T08:19:59Z", display_title="Svitlo Volyn", conclusion="success"))
+        api.get.side_effect = [runs, jobs, artifacts()] * 2
         with self.assertRaises(SyncError):
             h.recover(sync, api, context())
         sync.oid.assert_not_called()
@@ -140,7 +169,7 @@ class Guards(unittest.TestCase):
     def test_missing_preflight_evidence(self):
         for runs in ([], [dict(run_info(), conclusion="success")]):
             api = Mock()
-            api.get.return_value = {"workflow_runs": runs}
+            api.get.return_value = page(*runs)
             with self.assertRaises(SyncError):
                 h.recover(Mock(), api, context())
 
@@ -149,8 +178,8 @@ class Guards(unittest.TestCase):
             api = api_for(b"")
             runs, jobs = api.get(), api.get()
             if saved:
-                jobs["jobs"][0]["steps"].append({"name": "Save publication history", "conclusion": "success"})
-            api.get.side_effect = [runs, jobs, {"artifacts": []}]
+                jobs["jobs"][0]["steps"][-1]["conclusion"] = "success"
+            api.get.side_effect = [runs, jobs, artifacts()] * 2
             if saved:
                 self.assertFalse(h.recover(Mock(), api, context()))
             else:
@@ -181,7 +210,7 @@ class Guards(unittest.TestCase):
     def test_invalid_or_missing_artifact(self):
         for field, value in (("expired", True), ("digest", "invalid"), ("name", "other")):
             api, sync = api_for(b"invalid"), Mock()
-            api.get.side_effect = [api.get(), api.get(), {"artifacts": [{**metadata(b"invalid"), field: value}]}]
+            api.get.side_effect = [api.get(), api.get(), artifacts({**metadata(b"invalid"), field: value})] * 2
             with self.assertRaises(SyncError):
                 h.recover(sync, api, context())
             sync.run.assert_not_called()
@@ -190,7 +219,7 @@ class Guards(unittest.TestCase):
         for field, value in (("head_branch", "platform-resilience"), ("head_repository", {"id": 55}),
                              ("path", "another.yml"), ("event", "pull_request")):
             api, sync = Mock(), Mock()
-            api.get.return_value = {"workflow_runs": [current_run(), {**run_info(), field: value}]}
+            api.get.return_value = page(current_run(), {**run_info(), field: value})
             with self.assertRaises(SyncError):
                 h.recover(sync, api, context())
             sync.run.assert_not_called()
@@ -211,8 +240,10 @@ class Recovery(unittest.TestCase):
     advance = git_tests.LocalRepos.advance
 
     def backup(self):
+        self.sha = self.client.oid("rev-parse", "HEAD")
+        self.env = dict(context(), GITHUB_SHA=self.sha)
         folder = self.repo.parent / "backup"
-        self.assertTrue(h.prepare(self.client, folder, dict(context(), GITHUB_RUN_ID="122")))
+        self.assertTrue(h.prepare(self.client, folder, dict(self.env, GITHUB_RUN_ID="122")))
         return {p.name: p.read_bytes() for p in folder.iterdir()}
 
     def test_recover_missing_push_with_remote_changes(self):
@@ -221,12 +252,37 @@ class Recovery(unittest.TestCase):
         self.write(self.repo, git_tests.FIRST, git_tests.initial())
         with patch("bot.main", side_effect=AssertionError):
             for _ in range(2):
-                self.assertTrue(h.recover(self.client, api_for(raw), context()))
+                self.assertTrue(h.recover(self.client, api_for(raw, self.sha), self.env))
         result = self.remote(git_tests.FIRST)
         self.assertIn(git_tests.DAY, result)
         self.assertIn(git_tests.DAY, result["_viber"])
         self.assertEqual(self.git(self.origin, "show", "main:bot.py"), b"remote code")
         self.assertEqual(self.git(self.origin, "rev-list", "--count", "main"), b"3")
+
+    def test_after_restore_requires_matching_git_state(self):
+        raw = archive(self.backup())
+        restored = dict(run_info(), id=123, run_number=123, conclusion="success",
+                        head_sha=self.sha, created_at="2026-12-29T08:22:00Z",
+                        updated_at="2026-12-29T08:22:45Z")
+        env = dict(self.env, GITHUB_RUN_ID="124", GITHUB_RUN_NUMBER="124")
+
+        def next_cycle():
+            api = api_for(raw, self.sha)
+            runs, failed, backup = api.get(), api.get(), api.get()
+            me, prior = runs["workflow_runs"]
+            api.get.side_effect = [page(dict(me, id=124, run_number=124), restored, prior),
+                                   jobs_for(restored, "restored"), failed, backup]
+            return h.recover(self.client, api, env)
+
+        with self.assertRaisesRegex(SyncError, "RESTORE_UNCONFIRMED"):
+            next_cycle()
+        self.assertTrue(h.recover(self.client, api_for(raw, self.sha), self.env))
+        # Advance only the temporary local fixture to the saved remote tree.
+        self.git(self.repo, "fetch", "origin", "main")
+        tree = self.git(self.repo, "rev-parse", "FETCH_HEAD").decode().strip()
+        self.git(self.repo, "update-ref", "HEAD", tree)
+        with patch.object(self.client, "run", side_effect=AssertionError):
+            self.assertFalse(next_cycle())
 
     def test_methods_survive_backup_merge_and_recovery(self):
         expected = {}
@@ -251,7 +307,7 @@ class Recovery(unittest.TestCase):
         self.git(self.peer, "push", "origin", "main")
         expected[git_tests.FIRST]["extra"] = True
         for _ in range(2):
-            self.assertTrue(h.recover(self.client, api_for(raw), context()))
+            self.assertTrue(h.recover(self.client, api_for(raw, self.sha), self.env))
             for name in h.FILES:
                 self.assertEqual(self.remote(name), expected[name])
 
@@ -263,10 +319,10 @@ class Recovery(unittest.TestCase):
             manifest[field] = value
             raw = archive({**files, "manifest.json": encode(manifest)})
             with self.assertRaises(SyncError):
-                h.recover(self.client, api_for(raw), context())
+                h.recover(self.client, api_for(raw, self.sha), self.env)
         for changes in ({"../x": b"bad"}, {git_tests.FIRST: b"[]"}):
             with self.assertRaises(SyncError):
-                h.recover(self.client, api_for(archive({**files, **changes})), context())
+                h.recover(self.client, api_for(archive({**files, **changes}), self.sha), self.env)
         self.assertEqual(self.remote(git_tests.FIRST), git_tests.initial())
 
     def test_real_history_schema(self):
@@ -282,5 +338,5 @@ class Recovery(unittest.TestCase):
         raw = archive(self.backup())
         self.advance(conflict=True)
         with self.assertRaises(SyncError):
-            h.recover(self.client, api_for(raw), context())
+            h.recover(self.client, api_for(raw, self.sha), self.env)
         self.assertEqual(self.remote(git_tests.FIRST)[git_tests.DAY], [0]*48)

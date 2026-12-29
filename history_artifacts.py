@@ -2,6 +2,7 @@
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 from hashlib import sha256
 from io import BytesIO
@@ -10,10 +11,11 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from time import monotonic, sleep
 from zipfile import BadZipFile, ZipFile
 
 import requests
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 from state_storage import StateError, DELIVERY_METHODS, PLATFORM_EVENTS, PLATFORM_ISSUES, decode, encode, validate_update
 from state_sync import BRANCH, FILES, MODES, WORKFLOW, Sync, SyncError, production_context, same
@@ -24,6 +26,29 @@ LEGACY_WORKFLOW_REVISION = "59aa573c3e731a7c552a2019fb8d1f4d556439aa"
 NAME = "publication-history-v1"
 LIMIT = 4 * 1024 * 1024
 TITLES = {f"history-v1 {BRANCH} {mode}": mode for mode in MODES}
+TEST_TITLES = {f"history-v1 {BRANCH} check"} | {
+    f"history-v1 {BRANCH} {prefix}{mode}"
+    for prefix in ("test-", "test-viber-")
+    for mode in ("today", "tomorrow", "both", "dual", "reminder", "restore-reminder", "emergency")
+}
+WAITING = {"queued", "pending", "waiting", "requested"}
+CHECK = "Check publication history"
+GROUPS = ("Check electricity schedules | 3.1", "Check electricity schedules | 5.1")
+EARLY = "Finish early reminders"
+PREPARE = "Prepare publication backup"
+UPLOAD = "Upload publication backup"
+SAVE = "Save publication history"
+READ_SECONDS = 25
+MAX_GETS = 40
+
+
+class Incomplete(SyncError):
+    """A new read-only snapshot may resolve the ambiguity."""
+
+
+def evidence(ok, code):
+    if not ok:
+        raise Incomplete(code)
 # Only structured fields of the bot may cross the artifact boundary.
 FIELDS = set("""delivery_method _emergency_method _admin_methods _official _viber _emergency _reminders _restore_reminders _schedule_publications
 _delivery_limits _delivery_pending _monitor_watchdog _lapka_watchdog slots date source updated
@@ -67,6 +92,11 @@ def request(operation, url, **kwargs):
     trace = _trace.get()
     start = monotonic()
     if trace is not None:
+        if "read_until" in trace:
+            remaining = trace["read_until"] - start
+            check(remaining > 0.5 and trace["gets"] < MAX_GETS, "READ_BUDGET")
+            trace["gets"] += 1
+            kwargs["timeout"] = min(remaining, 6)
         trace.update(api=operation, http=None, request_id=None, remaining=None, retry_after=None)
     try:
         response = requests.get(url, **kwargs)
@@ -78,6 +108,17 @@ def request(operation, url, **kwargs):
             trace.update(http=number(response.status_code),
                          remaining=number(headers.get("X-RateLimit-Remaining")),
                          retry_after=number(headers.get("Retry-After")))
+        if response.status_code in (429, 500, 502, 503, 504):
+            value = response.headers.get("Retry-After")
+            if value is not None and number(value) is None:
+                try:
+                    delay = parsedate_to_datetime(value) - datetime.now(timezone.utc)
+                except (ValueError, TypeError, OverflowError):
+                    raise SyncError("HTTP_RETRY_AFTER") from None
+                if trace is not None:
+                    trace["retry_after"] = max(0, int(delay.total_seconds()) + 1)
+            response.close()
+            raise Incomplete("HTTP_GET")
         return response
     finally:
         if trace is not None:
@@ -88,11 +129,11 @@ def failure_code(error, trace):
     if isinstance(error, (SyncError, StateError)):
         code = str(error).partition(" ")[0]
         return code if re.fullmatch("[A-Z_]{2,40}", code) else "UNEXPECTED"
-    if isinstance(error, requests.Timeout):
+    if isinstance(error, (requests.Timeout, ReadTimeoutError)):
         return "HTTP_TIMEOUT"
     if isinstance(error, requests.exceptions.JSONDecodeError):
         return "HTTP_JSON"
-    if isinstance(error, requests.RequestException):
+    if isinstance(error, (requests.RequestException, ProtocolError)):
         return "HTTP_NETWORK"
     if isinstance(error, BadZipFile):
         return "ZIP_INVALID"
@@ -235,7 +276,8 @@ class Actions:
         self.headers = {"Authorization": "Bearer " + env["GH_TOKEN"], "Accept": "application/vnd.github+json"}
 
     def get(self, path):
-        operation = "runs" if path.startswith("workflows/") else "jobs" if path.endswith("/jobs") else "artifacts"
+        operation = ("runs" if path.startswith("workflows/") else "jobs" if path.endswith("/jobs")
+                     else "artifacts" if path.endswith("/artifacts") else "run")
         response = request(operation, self.url + path, headers=self.headers, timeout=10, allow_redirects=False)
         check(response.status_code == 200, "HTTP_GET")
         return response.json()
@@ -255,96 +297,253 @@ class Actions:
             return raw
 
 
-def recover(sync, api, env):
-    production_context(env)
-    repo_id = int(env["GITHUB_REPOSITORY_ID"])
-    # Only the latest production run that reached delivery can have unresolved
-    # changes: all later deliveries themselves require a successful preflight.
-    trace = _trace.get() or {}
-    seen = set()
-    found_current = False
+def timestamp(value):
+    try:
+        result = datetime.fromisoformat(value)
+    except (ValueError, TypeError, OverflowError):
+        raise Incomplete("TIME_FORMAT") from None
+    evidence(result.tzinfo is not None, "TIME_FORMAT")
+    return result
+
+
+def origin(run, repo_id, workflow_id):
+    check(run["head_branch"] == "main", "RUN_BRANCH")
+    check(run["event"] == "workflow_dispatch", "RUN_EVENT")
+    check(run["path"].split("@")[0] == WORKFLOW and run["workflow_id"] == workflow_id, "RUN_PATH")
+    check(run["repository"]["id"] == run["head_repository"]["id"] == repo_id, "RUN_REPO")
+    check(re.fullmatch("[0-9a-f]{40}", run["head_sha"]), "RUN_HEAD")
+    evidence(type(run["run_attempt"]) is int and run["run_attempt"] > 0, "RUN_ATTEMPT")
+    evidence(timestamp(run["created_at"]) <= timestamp(run["updated_at"]), "RUN_TIME")
+
+
+def collection(response, key):
+    items = response[key]
+    evidence(isinstance(items, list) and type(response["total_count"]) is int
+             and response["total_count"] == len(items), key.upper() + "_COUNT")
+    return items
+
+
+def first_jobs(api, run, trace):
+    trace["stage"] = "JOBS"
+    jobs = collection(api.get(f"runs/{run['id']}/attempts/1/jobs"), "jobs")
+    trace["jobs"] += len(jobs)
+    for job in jobs:
+        check(job["run_id"] == run["id"] and job["head_sha"] == run["head_sha"]
+              and job["run_attempt"] == 1, "JOB_ORIGIN")
+    evidence(len({job["name"] for job in jobs}) == len(jobs), "JOBS_MULTIPLE")
+    return jobs
+
+
+def before_delivery(sync, api, run, trace, repo_id, workflow_id):
+    # A queued workflow can still have its default title. Require independent
+    # first-attempt evidence and the same serialized workflow as this checkout.
+    evidence(run["run_attempt"] == 1 and run["conclusion"] is None, "QUEUE_ATTEMPT")
+    sha = run["head_sha"]
+    sync.git("merge-base", "--is-ancestor", sha, "HEAD")
+    check(sync.oid("rev-parse", sha + ":" + WORKFLOW) ==
+          sync.oid("rev-parse", "HEAD:" + WORKFLOW), "QUEUE_REVISION")
+    jobs = first_jobs(api, run, trace)
+    evidence(not jobs or ({j["name"] for j in jobs} == {"publish", "test", "regression"}
+                          and all(j["status"] in WAITING and j["steps"] == []
+                                  and j["conclusion"] is None for j in jobs)), "QUEUE_JOBS")
+    trace["stage"] = "RUNS"
+    detail = api.get(f"runs/{run['id']}")
+    origin(detail, repo_id, workflow_id)
+    evidence(all(detail[k] == run[k] for k in ("id", "run_number", "head_sha", "run_attempt",
+                                               "created_at", "status", "conclusion", "display_title"))
+             and detail["updated_at"] == run["updated_at"] == run["created_at"], "QUEUE_CHANGED")
+    trace["waiting"] = trace.get("waiting", 0) + 1
+
+
+def publication(api, run, trace):
+    jobs = first_jobs(api, run, trace)
+    matches = [job for job in jobs if job["name"] == "publish"]
+    evidence(len(matches) == 1, "JOBS_MULTIPLE" if matches else "JOBS_MISSING")
+    evidence({j["name"] for j in jobs} == {"publish", "test", "regression"}
+             and all(j["status"] == "completed" and j["conclusion"] == "skipped"
+                     for j in jobs if j["name"] != "publish"), "JOBS_INCOMPLETE")
+    job = matches[0]
+    evidence(job["status"] == "completed" and job["conclusion"] in
+             ("success", "failure", "cancelled", "timed_out"), "JOB_STATUS")
+    start, end = timestamp(job["started_at"]), timestamp(job["completed_at"])
+    evidence(timestamp(run["created_at"]) <= start <= end <= timestamp(run["updated_at"]), "JOB_TIME")
+    steps = job["steps"]
+    evidence(isinstance(steps, list) and steps, "STEPS_EMPTY")
+    statuses = {}
+    for step in steps:
+        name = step["name"]
+        evidence(name not in statuses and step["status"] == "completed"
+                 and step["conclusion"] in ("success", "failure", "cancelled", "skipped"), "STEP_STATUS")
+        statuses[name] = step["conclusion"]
+    required = (CHECK, *GROUPS, EARLY, PREPARE, UPLOAD, SAVE)
+    evidence(tuple(k for k in statuses if k in required) == required, "STEPS_INCOMPLETE")
+    attempted = any(statuses[name] != "skipped" for name in (*GROUPS, EARLY))
+    if not attempted:
+        evidence(all(statuses[name] == "skipped" for name in (PREPARE, UPLOAD, SAVE)), "STEP_CONFLICT")
+        # A successful recovery deliberately skips both groups. It cannot by
+        # itself prove that any earlier delivery has been saved.
+        if statuses[CHECK] == "success" and job["conclusion"] == "success":
+            return start, end, "restored"
+        evidence(job["conclusion"] != "success", "STEP_CONFLICT")
+        return start, end, "skip"
+    check(statuses[CHECK] == "success", "CHECK_FAILED")
+    check(any(statuses[name] == "success" for name in GROUPS)
+          and all(statuses[name] in ("success", "skipped") for name in (*GROUPS, EARLY)),
+          "DELIVERY_UNCERTAIN")
+    if statuses[SAVE] == "success":
+        return start, end, "saved"
+    check(statuses[PREPARE] == "success", "PREPARE_FAILED")
+    check(statuses[UPLOAD] == "success", "UPLOAD_FAILED")
+    return start, end, "backup"
+
+
+def read_backup(sync, api, run, trace, repo_id):
+    trace["stage"] = "ARTIFACTS"
+    items = collection(api.get(f"runs/{run['id']}/artifacts"), "artifacts")
+    candidates = [a for a in items if a["name"] == NAME]
+    evidence(len(candidates) == 1, "BACKUP_MULTIPLE" if candidates else "BACKUP_MISSING")
+    artifact = candidates[0]
+    check(not artifact["expired"], "BACKUP_EXPIRED")
+    check(artifact["size_in_bytes"] <= LIMIT, "BACKUP_SIZE")
+    check(artifact["workflow_run"]["id"] == run["id"], "BACKUP_RUN")
+    check(artifact["workflow_run"]["head_branch"] == "main", "BACKUP_BRANCH")
+    trace["stage"] = "ARCHIVE"
+    return verify(sync, api.download(artifact["id"]), artifact, run, repo_id)
+
+
+def snapshot(sync, api, env, trace):
+    repo_id, current_id = int(env["GITHUB_REPOSITORY_ID"]), int(env["GITHUB_RUN_ID"])
+    prefix = "workflows/schedule.yml/runs?branch=main&event=workflow_dispatch&per_page=100&page="
+    seen, pages = set(), []
+    boundary = pending = restored = None
+    previous_number = total = None
     for page in range(1, 6):
         trace.update(page=page, stage="RUNS")
-        runs = api.get("workflows/schedule.yml/runs?branch=main&event=workflow_dispatch"
-                       f"&per_page=100&page={page}")["workflow_runs"]
+        response = api.get(prefix + str(page))
+        runs = response["workflow_runs"]
+        if page == 1:
+            total = response["total_count"]
+        evidence(type(total) is int and total == response["total_count"] and isinstance(runs, list)
+                 and len(runs) == min(100, total - len(seen)), "PAGE_COUNT")
+        pages.append(response)
+        for run in runs:
+            evidence(type(run["id"]) is int and run["id"] > 0 and run["id"] not in seen, "DUPLICATE_RUN")
+            seen.add(run["id"])
+        if page == 1:
+            current = next((r for r in runs if r["id"] == current_id), None)
+            evidence(current is not None, "CURRENT")
+            workflow_id = current["workflow_id"]
+            check(type(workflow_id) is int and workflow_id > 0 and current["run_attempt"] == 1
+                  and current["head_sha"] == env["GITHUB_SHA"]
+                  and current["run_number"] == int(env["GITHUB_RUN_NUMBER"]), "CURRENT_ORIGIN")
+            evidence(current["status"] == "in_progress" and current["conclusion"] is None, "CURRENT_STATUS")
+            evidence(TITLES.get(current["display_title"]) == env["RUN_MODE"], "MODE")
+            sync.git("merge-base", "--is-ancestor", current["head_sha"], "HEAD")
         for run in runs:
             trace["stage"] = "RUNS"
+            n = run["run_number"]
+            evidence(type(n) is int and n > 0 and (previous_number is None or n < previous_number), "PAGE_ORDER")
+            if boundary is None:
+                evidence(previous_number is None or n == previous_number - 1, "PAGE_GAP")
+            previous_number = n
+            # An older dispatch can finish later. Inspect the entire retrieved
+            # page for activity since the actual publish, including reruns.
+            if boundary and timestamp(run["updated_at"]) < boundary[0] and run["status"] == "completed":
+                continue
             observe_run(trace, run)
-            if isinstance(run, dict) and type(run.get("id")) is int:
-                if run["id"] in seen:
-                    trace["duplicate_run"] = True
-                seen.add(run["id"])
-            if run["id"] == int(env["GITHUB_RUN_ID"]):
-                check(TITLES.get(run["display_title"]) == env["RUN_MODE"], "MODE")
-                found_current = True
+            origin(run, repo_id, workflow_id)
+            if run["id"] == current_id:
                 trace["found_current"] = True
                 continue
-            if run["display_title"] == "Svitlo Volyn":
-                # Stop only at a verified, completed pre-migration dispatch.
-                sha = run["head_sha"]
-                check(found_current, "LEGACY_ORDER")
-                check(run["status"] == "completed", "LEGACY_STATUS")
-                check(run["conclusion"] == "success", "LEGACY_RESULT")
-                check(run["head_branch"] == "main", "LEGACY_BRANCH")
-                check(run["event"] == "workflow_dispatch", "LEGACY_EVENT")
-                check(run["path"].split("@")[0] == WORKFLOW, "LEGACY_PATH")
-                check(run["repository"]["id"] == run["head_repository"]["id"] == repo_id, "LEGACY_REPO")
-                check(re.fullmatch("[0-9a-f]{40}", sha), "LEGACY_SHA")
+            title = run["display_title"]
+            if title in TEST_TITLES:
+                continue
+            evidence(title in TITLES or title == "Svitlo Volyn", "RUN_TITLE")
+            if run["status"] in WAITING:
+                before_delivery(sync, api, run, trace, repo_id, workflow_id)
+                continue
+            # A late dispatch exits nonzero. Its skipped delivery steps are
+            # examined on subsequent runs, never treated as a saved boundary.
+            evidence(trace["found_current"], "COMPLETED_BEFORE_CURRENT"
+                     if run["status"] == "completed" else "BEFORE_CURRENT")
+            evidence(run["status"] == "completed", "IN_PROGRESS" if run["status"] == "in_progress" else "STATUS")
+            evidence(run["conclusion"] in ("success", "failure", "cancelled", "timed_out"), "RUN_RESULT")
+            sha = run["head_sha"]
+            if title == "Svitlo Volyn":
+                if boundary is not None:
+                    check(timestamp(run["updated_at"]) <= boundary[0], "ORDER_UNCERTAIN")
+                    continue
+                evidence(run["conclusion"] == "success" and run["run_attempt"] == 1, "LEGACY_RESULT")
                 sync.git("merge-base", "--is-ancestor", sha, env["GITHUB_SHA"])
-                check(sync.oid("log", "-1", "--format=%H", sha, "--", WORKFLOW)
-                      == LEGACY_WORKFLOW_REVISION, "REVISION")
-                return False
-            if run["display_title"] not in TITLES:
+                evidence(sync.oid("log", "-1", "--format=%H", sha, "--", WORKFLOW)
+                         == LEGACY_WORKFLOW_REVISION, "REVISION")
+                boundary = (timestamp(run["created_at"]), timestamp(run["updated_at"]))
+                break
+            sync.git("merge-base", "--is-ancestor", sha, "HEAD")
+            start, end, result = publication(api, run, trace)
+            if "JOB_STARTED_AT" in env:
+                evidence(end.timestamp() <= int(env["JOB_STARTED_AT"]), "JOB_OVERLAP")
+            if result in ("skip", "restored"):
+                if result == "restored" and run["conclusion"] == "success" and run["run_attempt"] == 1:
+                    restored = start
                 continue
-            check(run["head_branch"] == "main", "RUN_BRANCH")
-            check(run["event"] == "workflow_dispatch", "RUN_EVENT")
-            check(run["path"].split("@")[0] == WORKFLOW, "RUN_PATH")
-            check(run["repository"]["id"] == run["head_repository"]["id"] == repo_id, "RUN_REPO")
-            if run["status"] in ("queued", "pending", "waiting", "requested"):
+            if boundary:
+                check(end <= boundary[0] and result == "saved", "ORDER_UNCERTAIN")
                 continue
-            check(found_current, "COMPLETED_BEFORE_CURRENT" if run["status"] == "completed" else "BEFORE_CURRENT")
-            check(run["status"] == "completed", "IN_PROGRESS" if run["status"] == "in_progress" else "STATUS")
-            if run["conclusion"] == "success" and run["run_attempt"] == 1:
-                return False
-            prefix = f"runs/{int(run['id'])}"
-            trace["stage"] = "JOBS"
-            response = api.get(prefix + "/attempts/1/jobs")
-            jobs = response["jobs"]
-            if isinstance(jobs, list):
-                trace["jobs"] = trace.get("jobs", 0) + len(jobs)
-                if isinstance(response, dict) and response.get("total_count", len(jobs)) != len(jobs):
-                    trace["jobs_count_mismatch"] = True
-            production = [job for job in jobs if job["name"] == "publish"]
-            if not production and run["conclusion"] == "cancelled" and not jobs:
-                continue
-            check(len(production) == 1, "JOBS_MULTIPLE" if production else "JOBS_MISSING")
-            if isinstance(production[0], dict) and production[0].get("steps") == []:
-                trace["empty_steps"] = True
-            steps = {s["name"]: s["conclusion"] for s in production[0]["steps"]}
-            if steps.get("Save publication history") == "success":
-                return False
-            if not any(name.startswith("Check electricity schedules |") and status != "skipped"
-                       for name, status in steps.items()):
-                continue
-            check(steps.get("Check publication history") == "success", "CHECK_FAILED")
-            check(steps.get("Prepare publication backup") == "success", "PREPARE_FAILED")
-            check(steps.get("Upload publication backup") == "success", "UPLOAD_FAILED")
-            trace["stage"] = "ARTIFACTS"
-            candidates = [a for a in api.get(prefix + "/artifacts")["artifacts"] if a["name"] == NAME]
-            check(len(candidates) == 1, "BACKUP_MULTIPLE" if candidates else "BACKUP_MISSING")
-            artifact = candidates[0]
-            check(not artifact["expired"], "BACKUP_EXPIRED")
-            check(artifact["size_in_bytes"] <= LIMIT, "BACKUP_SIZE")
-            check(artifact["workflow_run"]["id"] == run["id"], "BACKUP_RUN")
-            check(artifact["workflow_run"]["head_branch"] == "main", "BACKUP_BRANCH")
-            trace["stage"] = "ARCHIVE"
-            changes = verify(sync, api.download(artifact["id"]), artifact, run, repo_id)
-            sync.run(changes)
-            return True
-        if len(runs) < 100:
-            check(found_current, "CURRENT")
-            return False
-    raise SyncError("PAGE_LIMIT Неможливо підтвердити попередню історію")
+            boundary = (start, end)
+            if result == "backup":
+                pending = run
+        if boundary or len(seen) == total:
+            break
+    else:
+        raise SyncError("PAGE_LIMIT")
+    evidence(trace["found_current"], "CURRENT")
+    evidence(boundary is not None, "NO_BOUNDARY")
+    if len(pages) > 1:
+        for i, prior in enumerate(pages, 1):
+            evidence(api.get(prefix + str(i)) == prior, "PAGE_CHANGED")
+    if pending:
+        observe_run(trace, pending)
+        changes = read_backup(sync, api, pending, trace, repo_id)
+        if restored is not None and restored >= boundary[1]:
+            check(not sync.plan("HEAD", changes), "RESTORE_UNCONFIRMED")
+            return None
+        return changes
+    return None
+
+
+def recover(sync, api, env):
+    production_context(env)
+    trace = _trace.get()
+    token = None
+    if trace is None:
+        trace = {}
+        token = _trace.set(trace)
+    trace.update(read_until=monotonic() + READ_SECONDS, gets=0)
+    try:
+        for attempt in range(2):
+            trace.update(found_current=False, jobs=0, waiting=0, retries=attempt)
+            try:
+                changes = snapshot(sync, api, env, trace)
+                break
+            except (Incomplete, requests.Timeout, requests.ConnectionError, ReadTimeoutError,
+                    ProtocolError, requests.exceptions.ChunkedEncodingError,
+                    requests.exceptions.JSONDecodeError, KeyError, TypeError, IndexError, AttributeError) as error:
+                delay = max(1, trace.get("retry_after") or 0)
+                if attempt or delay > 5 or monotonic() + delay + 1 >= trace["read_until"]:
+                    raise
+                trace["retry_code"] = failure_code(error, trace)
+                sleep(delay)
+        check(monotonic() < trace["read_until"], "READ_BUDGET")
+    finally:
+        trace.pop("read_until", None)
+        if token is not None:
+            _trace.reset(token)
+    # No retry of a state write or of a delivery by the read loop.
+    if changes is None:
+        return False
+    sync.run(changes)
+    return True
 
 
 def main(command, env):
