@@ -16,43 +16,43 @@ class History(dict):
     """Only dictionary entries are serialized, never the read guard or diagnostics."""
 
 
-def require(condition, field):
+def require(condition, field, reason):
     if not condition:
-        raise StateError(f"Некоректна історія ({field})")
+        raise StateError(f"ST_{reason} Некоректна історія ({field})")
 
 
 def mapping(value, field):
-    require(isinstance(value, dict), field)
+    require(isinstance(value, dict), field, "MAP")
     return value
 
 
 def day(value):
     try:
-        require(isinstance(value, str) and date.fromisoformat(value).isoformat() == value, "дата")
+        require(isinstance(value, str) and date.fromisoformat(value).isoformat() == value, "дата", "DATE")
     except ValueError:
-        raise StateError("Некоректна дата історії") from None
+        raise StateError("ST_DATE_PARSE Некоректна дата історії") from None
 
 
 def timestamp(value):
     try:
-        require(isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None, "час")
+        require(isinstance(value, str) and datetime.fromisoformat(value).tzinfo is not None, "час", "TIME")
     except ValueError:
-        raise StateError("Некоректний час історії") from None
+        raise StateError("ST_TIME_PARSE Некоректний час історії") from None
 
 
 def interval(value):
     require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d", value),
-            "інтервал")
+            "інтервал", "INTERVAL")
     day(value[:10])
 
 
 def epoch(value):
-    require(type(value) in (int, float) and 0 <= value < 253402300800, "термін")
+    require(type(value) in (int, float) and 0 <= value < 253402300800, "термін", "EPOCH")
 
 
 def slots(values):
     require(isinstance(values, list) and len(values) == 48
-            and all(type(item) is int and item in (0, 1) for item in values), "слоти")
+            and all(type(item) is int and item in (0, 1) for item in values), "слоти", "SLOTS")
 
 
 PLATFORM_KEYS = ("telegram", "telegram_channel", "viber", "viber_channel")
@@ -66,13 +66,13 @@ DELIVERY_METHODS = ("SENT_PHOTO", "SENT_TEXT", "SENT_FALLBACK")
 def validate_shared(state):
     for event, receipt in mapping(state.get("_admin_methods", {}), "_admin_methods").items():
         require(event.startswith("admin:") and event[6:] in (
-            "monitor", "monitor-recovery", "lapka", "lapka-recovery", *PLATFORM_EVENTS), "_admin_methods")
+            "monitor", "monitor-recovery", "lapka", "lapka-recovery", *PLATFORM_EVENTS), "_admin_methods", "ADMIN_EVENT")
         mapping(receipt, "_admin_methods")
-        require(receipt.get("delivery_method") == "SENT_TEXT", "delivery_method")
-        require(receipt.get("via") in ("telegram", "viber"), "via")
+        require(receipt.get("delivery_method") == "SENT_TEXT", "delivery_method", "ADMIN_METHOD")
+        require(receipt.get("via") in ("telegram", "viber"), "via", "ADMIN_VIA")
         epoch(receipt.get("at"))
     for key, item in mapping(state.get("_platform_watchdog", {}), "_platform_watchdog").items():
-        require(key in PLATFORM_KEYS, "_platform_watchdog")
+        require(key in PLATFORM_KEYS, "_platform_watchdog", "PLATFORM")
         mapping(item, key)
         for name in ("since", "updated"):
             epoch(item.get(name))
@@ -80,32 +80,32 @@ def validate_shared(state):
             if name in item:
                 epoch(item[name])
         if "issue" in item:
-            require(item["issue"] in PLATFORM_ISSUES, key)
-            require(type(item.get("failures")) is int and item["failures"] > 0, key)
-            require(type(item.get("cycle")) is int and item["cycle"] >= 0, key)
+            require(item["issue"] in PLATFORM_ISSUES, key, "ISSUE")
+            require(type(item.get("failures")) is int and item["failures"] > 0, key, "FAILURES")
+            require(type(item.get("cycle")) is int and item["cycle"] >= 0, key, "CYCLE")
         else:
-            require(type(item.get("recovering")) is bool, key)
-        require(item.get("via", "github") in ("telegram", "viber", "github"), key)
+            require(type(item.get("recovering")) is bool, key, "RECOVERING")
+        require(item.get("via", "github") in ("telegram", "viber", "github"), key, "VIA")
 
     for key, entry in mapping(state.get("_official", {}), "_official").items():
         day(key)
         mapping(entry, "_official")
-        require(entry.get("date", key) == key and entry.get("source", "official") == "official", "_official")
+        require(entry.get("date", key) == key and entry.get("source", "official") == "official", "_official", "OFFICIAL")
         slots(entry.get("slots"))
         timestamp(entry.get("updated"))
         if "off_minutes" in entry:
             minutes = entry["off_minutes"]
-            require(type(minutes) is int and minutes == sum(entry["slots"]) * 30, "off_minutes")
+            require(type(minutes) is int and minutes == sum(entry["slots"]) * 30, "off_minutes", "MINUTES")
     for field in ("_monitor_watchdog", "_lapka_watchdog"):
         if field in state:
             record = mapping(state[field], field)
             if "reason" in record:
-                require(isinstance(record["reason"], str), field)
+                require(isinstance(record["reason"], str), field, "REASON")
             for key in ("since", "last_alert_at", "recovered_at", "last_recovery_attempt_at"):
                 if key in record:
                     timestamp(record[key])
             if "reported_via" in record:
-                require(record["reported_via"] in ("telegram", "viber", "github"), field)
+                require(record["reported_via"] in ("telegram", "viber", "github"), field, "REPORTED")
 
 
 def validate_delivery(history):
@@ -115,7 +115,7 @@ def validate_delivery(history):
             epoch(limits[key])
     for event, entry in mapping(history.get("_delivery_pending", {}), "_delivery_pending").items():
         mapping(entry, "_delivery_pending")
-        require(type(entry.get("attempts")) is int and entry["attempts"] in (1, 2), "attempts")
+        require(type(entry.get("attempts")) is int and entry["attempts"] in (1, 2), "attempts", "ATTEMPTS")
         epoch(entry.get("next"))
         if entry.get("expires") is not None:
             epoch(entry["expires"])
@@ -126,15 +126,15 @@ def validate_delivery(history):
             slots(version)
         elif kind in ("start", "restore"):
             interval(key)
-            require(version == key, "version")
+            require(version == key, "version", "VERSION")
         elif event == "emergency":
-            require(type(version) is bool, "emergency")
+            require(type(version) is bool, "emergency", "EMERGENCY_VERSION")
         elif kind == "admin" and key in PLATFORM_EVENTS:
             epoch(version)
         elif kind == "admin" and key in ("lapka", "monitor", "lapka-recovery", "monitor-recovery"):
             timestamp(version)
         else:
-            raise StateError("Невідома подія _delivery_pending")
+            raise StateError("ST_EVENT Невідома подія _delivery_pending")
 
 
 def validate_platform(history):
@@ -146,17 +146,17 @@ def validate_platform(history):
             slots(value)
             dates.add(key)
     if "_emergency" in history:
-        require(type(history["_emergency"]) is bool, "_emergency")
+        require(type(history["_emergency"]) is bool, "_emergency", "EMERGENCY")
     if "_emergency_method" in history:
-        require("_emergency" in history and history["_emergency_method"] == "SENT_TEXT", "_emergency_method")
+        require("_emergency" in history and history["_emergency_method"] == "SENT_TEXT", "_emergency_method", "EMERGENCY_METHOD")
     for key, record in mapping(history.get("_schedule_publications", {}), "_schedule_publications").items():
         day(key)
-        require(key in dates, "відсутній графік публікації")
+        require(key in dates, "відсутній графік публікації", "NO_SCHEDULE")
         mapping(record, "_schedule_publications")
         timestamp(record.get("sent_at"))
         if "delivery_method" in record:
-            require(record["delivery_method"] in DELIVERY_METHODS, "delivery_method")
-            require("dual_preview" not in record or record["delivery_method"] == "SENT_PHOTO", "dual_preview")
+            require(record["delivery_method"] in DELIVERY_METHODS, "delivery_method", "METHOD")
+            require("dual_preview" not in record or record["delivery_method"] == "SENT_PHOTO", "dual_preview", "PREVIEW")
         slots(record.get("slots"))
         if "dual_preview" in record:
             preview = mapping(record["dual_preview"], "dual_preview")
@@ -166,18 +166,18 @@ def validate_platform(history):
         for key, record in mapping(history.get(field, {}), field).items():
             interval(key)
             mapping(record, field)
-            require(record.get("status") in ("sent", "suppressed"), field)
+            require(record.get("status") in ("sent", "suppressed"), field, "REMINDER")
             timestamp(record.get("at"))
             if "delivery_method" in record:
-                require(record["status"] == "sent" and record["delivery_method"] == "SENT_TEXT", "delivery_method")
+                require(record["status"] == "sent" and record["delivery_method"] == "SENT_TEXT", "delivery_method", "REMINDER_METHOD")
     validate_delivery(history)
     require(dates or "_emergency" in history or history.get("_delivery_pending") or history.get("_delivery_limits")
-            or history.get("_reminders") or history.get("_restore_reminders"), "порожня платформа")
+            or history.get("_reminders") or history.get("_restore_reminders"), "порожня платформа", "EMPTY_PLATFORM")
 
 
 def validate_state(state, *, allow_partial=False):
     mapping(state, "корінь")
-    require(state, "порожній файл")
+    require(state, "порожній файл", "EMPTY")
     validate_shared(state)
     blocked = {}
     platforms = {"Telegram": state}
@@ -190,19 +190,19 @@ def validate_state(state, *, allow_partial=False):
             if not allow_partial:
                 raise
             blocked[name] = str(error)
-    require(len(blocked) < len(platforms), "немає достовірної історії")
+    require(len(blocked) < len(platforms), "немає достовірної історії", "NO_VALID")
     return blocked
 
 
 def unique_object(pairs):
     data = dict(pairs)
-    require(len(data) == len(pairs), "повтор ключа JSON")
+    require(len(data) == len(pairs), "повтор ключа JSON", "DUPLICATE")
     return data
 
 
 def finite(value):
     number = float(value)
-    require(math.isfinite(number), "число JSON")
+    require(math.isfinite(number), "число JSON", "NONFINITE")
     return number
 
 
@@ -211,14 +211,14 @@ def decode(raw):
         return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
                           parse_float=finite, parse_constant=finite)
     except (ValueError, RecursionError):
-        raise StateError("Пошкоджений JSON історії") from None
+        raise StateError("ST_JSON Пошкоджений JSON історії") from None
 
 
 def read_state(path, *, allow_partial=False):
     try:
         raw = path.read_bytes()
     except OSError as error:
-        raise StateError(f"Історія недоступна ({type(error).__name__})") from None
+        raise StateError(f"ST_READ Історія недоступна ({type(error).__name__})") from None
     data = decode(raw)
     blocked = validate_state(data, allow_partial=allow_partial)
     state = History(data)
@@ -233,19 +233,19 @@ def encode(value):
 
 def validate_update(before, state):
     blocked = validate_state(before, allow_partial=True)
-    require(validate_state(state, allow_partial=True) == blocked, "зміна доступності історії")
+    require(validate_state(state, allow_partial=True) == blocked, "зміна доступності історії", "AVAILABILITY")
     if "Viber" in blocked:
-        require(encode(before["_viber"]) == encode(state["_viber"]), "ізольований Viber")
+        require(encode(before["_viber"]) == encode(state["_viber"]), "ізольований Viber", "VIBER")
     if "Telegram" in blocked:
         def protected(data):
             return {k: v for k, v in data.items() if k not in ("_viber", "_official")}
-        require(encode(protected(before)) == encode(protected(state)), "ізольований Telegram")
-    require(before.get("_official", {}).keys() <= state.get("_official", {}).keys(), "втрата кешу")
+        require(encode(protected(before)) == encode(protected(state)), "ізольований Telegram", "TELEGRAM")
+    require(before.get("_official", {}).keys() <= state.get("_official", {}).keys(), "втрата кешу", "CACHE")
     for old, new in ((before, state), (before.get("_viber"), state.get("_viber"))):
         if isinstance(old, dict):
             require(isinstance(new, dict) and old.keys() <= new.keys() | {
                 "_delivery_pending", "_delivery_limits", "_monitor_watchdog", "_lapka_watchdog"
-            }, "втрата історії")
+            }, "втрата історії", "LOSS")
 
 
 def save_checkpoint(state, path):
@@ -263,17 +263,17 @@ def save_checkpoint(state, path):
             out.flush()
             os.fsync(out.fileno())
         actual = temporary.read_bytes()
-        require(actual == payload and decode(actual) == state, "перевірка запису")
-        require(path.read_bytes() == original, "файл змінено після читання")
+        require(actual == payload and decode(actual) == state, "перевірка запису", "VERIFY")
+        require(path.read_bytes() == original, "файл змінено після читання", "CHANGED")
         temporary.replace(path)
         temporary = None
         if isinstance(state, History):
             state.original = payload
     except (OSError, TypeError, ValueError, RecursionError) as error:
-        raise StateError(f"Помилка запису історії ({type(error).__name__})") from None
+        raise StateError(f"ST_WRITE Помилка запису історії ({type(error).__name__})") from None
     finally:
         if temporary is not None:
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
-                print("Не вдалося прибрати тимчасовий файл історії")
+                print("ST_CLEANUP Не вдалося прибрати тимчасовий файл історії")

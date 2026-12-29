@@ -35,7 +35,7 @@ def choose(base, local, remote, field):
         return remote
     if same(remote, base):
         return local
-    raise SyncError(f"Неоднозначний конфлікт: {field}")
+    raise SyncError("SY_CONFLICT Неоднозначний конфлікт")
 
 
 def keys(*maps):
@@ -74,7 +74,7 @@ def merge_pending(event, histories, values):
             matches = receipt["status"] == "sent" and event.endswith(":" + version)
         if matches:
             return MISSING
-        raise SyncError("Конфлікт підтвердження та невизначеної доставки")
+        raise SyncError("SY_PENDING Конфлікт підтвердження та невизначеної доставки")
     return choose(*values, "_delivery_pending")
 
 
@@ -165,21 +165,21 @@ class Sync:
         if args[0] == "push":
             remaining -= 15
         if remaining <= 0:
-            raise SyncError("Вичерпано бюджет збереження")
+            raise SyncError("SY_BUDGET Вичерпано бюджет збереження")
         try:
             proc = subprocess.run(["git", *args], cwd=self.repo, env=self.env,
                                   input=data, capture_output=True, timeout=min(15, remaining))
         except subprocess.TimeoutExpired:
-            raise Transient(f"git {args[0]}: таймаут") from None
+            raise Transient(f"SY_TIMEOUT git {args[0]}: таймаут") from None
         if proc.returncode:
             # Never print Git's raw remote diagnostics or credentials.
             detail = proc.stderr.lower()
             if any(x in detail for x in (b"authentication failed", b"permission denied",
                                          b"error: 403", b"error: 401", b"protected branch", b"denied to",
                                          b"could not read username", b"repository not found")):
-                raise SyncError(f"git {args[0]}: немає доступу")
+                raise SyncError(f"SY_ACCESS git {args[0]}: немає доступу")
             error = Transient if args[0] in ("fetch", "push") else SyncError
-            raise error(f"git {args[0]}: код {proc.returncode}")
+            raise error(f"SY_EXIT git {args[0]}: код {proc.returncode}")
         return proc.stdout
 
     def oid(self, *args, **kwargs):
@@ -203,7 +203,7 @@ class Sync:
         for name, content in updates.items():
             mode = self.git("ls-tree", tip, "--", name).split()[0]
             if mode != b"100644":
-                raise SyncError("Неприпустимий тип файлу історії")
+                raise SyncError("SY_TYPE Неприпустимий тип файлу історії")
             blob = self.oid("hash-object", "-w", "--stdin", data=content)
             self.git("update-index", "--cacheinfo", f"100644,{blob},{name}")
         tree = self.oid("write-tree")
@@ -215,7 +215,7 @@ class Sync:
             raw = self.git("cat-file", "blob", "HEAD:" + name)
             path = self.repo / name
             if path.is_symlink():
-                raise SyncError("Символічне посилання замість історії")
+                raise SyncError("SY_LINK Символічне посилання замість історії")
             current = path.read_bytes()
             if current == raw:
                 continue
@@ -245,7 +245,7 @@ class Sync:
                 commit = self.prepare(tip, updates)
                 # Leave enough of the 90 s budget to check a lost acknowledgement.
                 if self.deadline - monotonic() < 20:
-                    raise SyncError("Недостатньо часу для push та перевірки підтвердження")
+                    raise SyncError("SY_PUSH_BUDGET Недостатньо часу для push та перевірки підтвердження")
                 print(f"Збереження історії: спроба {attempt}/3", flush=True)
                 try:
                     self.git("push", "origin", f"{commit}:{BRANCH}")
@@ -258,7 +258,7 @@ class Sync:
                 return
             except Transient as error:
                 print(error, flush=True)
-        raise SyncError("Збереження історії не підтверджено за відведені спроби або час")
+        raise SyncError("SY_UNCONFIRMED Збереження історії не підтверджено за відведені спроби або час")
 
 
 WORKFLOW = ".github/workflows/schedule.yml"
@@ -267,10 +267,16 @@ MODES = ("normal", "today", "tomorrow", "both")
 
 def production_context(env):
     repo = env["GITHUB_REPOSITORY"]
-    if (env.get("GITHUB_REF") != BRANCH or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
-            or env.get("GITHUB_WORKFLOW_REF") != f"{repo}/{WORKFLOW}@{BRANCH}"
-            or env.get("RUN_MODE") not in MODES or env.get("GITHUB_RUN_ATTEMPT") != "1"):
-        raise SyncError("Заборонений контекст збереження історії")
+    if env.get("GITHUB_REF") != BRANCH:
+        raise SyncError("SY_REF Заборонений контекст збереження історії")
+    if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise SyncError("SY_EVENT Заборонений контекст збереження історії")
+    if env.get("GITHUB_WORKFLOW_REF") != f"{repo}/{WORKFLOW}@{BRANCH}":
+        raise SyncError("SY_WORKFLOW Заборонений контекст збереження історії")
+    if env.get("RUN_MODE") not in MODES:
+        raise SyncError("SY_MODE Заборонений контекст збереження історії")
+    if env.get("GITHUB_RUN_ATTEMPT") != "1":
+        raise SyncError("SY_ATTEMPT Заборонений контекст збереження історії")
     return repo
 
 
@@ -287,4 +293,4 @@ if __name__ == "__main__":
     except (SyncError, StateError) as error:
         raise SystemExit(str(error)) from None
     except OSError as error:
-        raise SystemExit(f"Помилка файлової системи: {type(error).__name__}") from None
+        raise SystemExit(f"SY_IO Помилка файлової системи: {type(error).__name__}") from None
