@@ -144,7 +144,61 @@ class Incident(unittest.TestCase):
         self.replay([first, dict(second, total_count=102)], "PAGE_COUNT", retry=True)
         self.replay([first, second, jobs_for(ok, "saved"), second], "PAGE_CHANGED", retry=True)
         self.replay([first, second, jobs_for(ok, "saved"), first, second])
+        refreshed = dict(first, workflow_runs=[dict(r, url="new") for r in first["workflow_runs"]])
+        self.replay([first, second, jobs_for(ok, "saved"), refreshed, second])
         self.replay([page(current_run(), run(121))], "PAGE_GAP", retry=True)
+
+    def test_incident_6_long_chain(self):
+        ok = run(17370, result="success")
+        slow = dict(run(17371), updated_at=run(17374)["updated_at"])
+        cancelled = run(17372, result="cancelled")
+        failures = [run(n) for n in range(17445, 17372, -1)]
+        listing = page(run(17446, "in_progress"), *failures, cancelled, slow, ok)
+        replies = [listing, *(jobs_for(r, "skip") for r in failures), EMPTY,
+                   jobs_for(slow, "skip"), jobs_for(ok, "saved")]
+        self.assertLess(len(replies), h.MAX_GETS)
+        data = self.replay(replies, current=17446)
+        self.assertEqual(data["cancelled_before_start"], 1)
+
+    def test_empty_cancel_needs_exclusive_owner(self):
+        saved = run(121, result="success")
+        cancelled = run(122, result="cancelled")
+        for owner, item in [(saved, cancelled),
+                            (dict(saved, updated_at=cancelled["updated_at"]), cancelled),
+                            (dict(saved, updated_at=run(123)["updated_at"]), dict(cancelled, head_sha="b"*40))]:
+            self.replay([page(current_run(), item, owner), EMPTY, jobs_for(owner, "saved")],
+                        "CANCEL_UNPROVEN", retry=True)
+        self.replay([page(current_run(), dict(cancelled, run_attempt=2)), EMPTY], "JOBS_MISSING", retry=True)
+        partial = jobs_for(cancelled, "backup")
+        partial["jobs"][0]["steps"][1]["conclusion"] = "cancelled"
+        self.replay([page(current_run(), cancelled), partial], "DELIVERY_UNCERTAIN")
+
+    def test_pending_metadata_and_optional_jobs(self):
+        q, saved = waiting(124), run(122, result="success")
+        detail = dict(q, updated_at=run(125)["updated_at"], status="pending")
+        job = jobs_for(saved, "saved")["jobs"][0]
+        job["steps"] = [s for s in job["steps"] if s["name"] not in (h.PREPARE, h.UPLOAD)]
+        self.replay([page(q, current_run(), saved), EMPTY, detail, dict(total_count=1, jobs=[job])])
+        pending = jobs_for(q, "skip")
+        pending["jobs"][0].update(status="queued", conclusion=None, steps=[])
+        self.replay([page(q, current_run(), saved), pending, detail, dict(total_count=1, jobs=[job])])
+
+    def test_cancel_during_current_checkout(self):
+        clock = self.enterContext(patch.object(h, "datetime", wraps=datetime))
+        clock.now.return_value = datetime(2026, 11, 2, tzinfo=timezone.utc)
+        ok = run(122, result="success")
+        me = run(123, "in_progress")
+        item = dict(run(124, result="cancelled"), display_title="Svitlo Volyn")
+        env = dict(context(), JOB_STARTED_AT=str(int(h.timestamp(me["created_at"]).timestamp())))
+        api, sync = Mock(), Mock()
+        replies = [page(item, me, ok), EMPTY, jobs_for(ok, "saved")]
+        api.get.side_effect = replies
+        self.assertFalse(h.recover(sync, api, env))
+        sync.oid.side_effect = ["a"*40, "b"*40]
+        api.get.side_effect = replies
+        with self.assertRaisesRegex(h.SyncError, "QUEUE_REVISION"):
+            h.recover(sync, api, env)
+        sync.run.assert_not_called()
 
     def test_job_evidence(self):
         ok = run(121, result="success")
@@ -219,8 +273,7 @@ class Incident(unittest.TestCase):
         self.replay([page(current_run(), forced), saved])
         self.replay([page(current_run(), forced, older), saved, jobs_for(older, "backup")],
                     "ORDER_UNCERTAIN")
-        self.replay([page(current_run(), forced), dict(saved, jobs=saved["jobs"][:1], total_count=1)],
-                    "JOBS_INCOMPLETE", retry=True)
+        self.replay([page(current_run(), forced), dict(saved, jobs=saved["jobs"][:1], total_count=1)])
         saved["jobs"][0]["run_attempt"] = 2
         self.replay([page(current_run(), forced), saved], "JOB_ORIGIN")
 
@@ -264,7 +317,7 @@ class Incident(unittest.TestCase):
         for status in (403, 429, 500, 502, 503, 504, None):
             log = StringIO()
             with (patch.object(h, "TemporaryDirectory") as temp, patch.object(h, "Sync"),
-                  patch.object(h.requests, "get") as get, redirect_stderr(log)):
+                  patch.object(h.requests.Session, "get") as get, redirect_stderr(log)):
                 temp.return_value.__enter__.return_value = "."
                 get.return_value.status_code = status
                 get.return_value.headers = {"Location": "https://secret-marker",

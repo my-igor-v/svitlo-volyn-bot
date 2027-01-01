@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from state_storage import StateError, decode, encode, validate_state, validate_update
+from state_storage import ADMIN_FIELDS, StateError, decode, encode, validate_state, validate_update
 
 FILES = ("state.json", "state_5_1.json")
 BRANCH = "refs/heads/main"
@@ -116,6 +116,8 @@ def merge_platform(base, local, remote):
                 put(result, key, choose(*values, key))
             else:
                 result[key] = merge_platform(*(v if v is not MISSING else {} for v in values))
+        elif key in ADMIN_FIELDS and same(values[0], values[1]) and same(values[0], values[2]):
+            put(result, key, values[0])
         elif key in RECORDS:
             maps = [v if v is not MISSING else {} for v in values]
             records = {}

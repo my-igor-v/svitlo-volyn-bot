@@ -63,7 +63,29 @@ PLATFORM_ISSUES = ("network", "rate", "token", "target", "config")
 DELIVERY_METHODS = ("SENT_PHOTO", "SENT_TEXT", "SENT_FALLBACK")
 
 
-def validate_shared(state):
+ADMIN_FIELDS = ("_admin_methods", "_platform_watchdog", "_monitor_watchdog", "_lapka_watchdog")
+
+
+def validate_shared(state, *, allow_partial=False):
+    for key, entry in mapping(state.get("_official", {}), "_official").items():
+        day(key)
+        mapping(entry, "_official")
+        require(entry.get("date", key) == key and entry.get("source", "official") == "official", "_official", "OFFICIAL")
+        slots(entry.get("slots"))
+        timestamp(entry.get("updated"))
+        if "off_minutes" in entry:
+            minutes = entry["off_minutes"]
+            require(type(minutes) is int and minutes == sum(entry["slots"]) * 30, "off_minutes", "MINUTES")
+    try:
+        validate_admin(state)
+    except StateError:
+        if not allow_partial:
+            raise
+        return {"Admin": "ST_ADMIN"}
+    return {}
+
+
+def validate_admin(state):
     for event, receipt in mapping(state.get("_admin_methods", {}), "_admin_methods").items():
         require(event.startswith("admin:") and event[6:] in (
             "monitor", "monitor-recovery", "lapka", "lapka-recovery", *PLATFORM_EVENTS), "_admin_methods", "ADMIN_EVENT")
@@ -87,15 +109,6 @@ def validate_shared(state):
             require(type(item.get("recovering")) is bool, key, "RECOVERING")
         require(item.get("via", "github") in ("telegram", "viber", "github"), key, "VIA")
 
-    for key, entry in mapping(state.get("_official", {}), "_official").items():
-        day(key)
-        mapping(entry, "_official")
-        require(entry.get("date", key) == key and entry.get("source", "official") == "official", "_official", "OFFICIAL")
-        slots(entry.get("slots"))
-        timestamp(entry.get("updated"))
-        if "off_minutes" in entry:
-            minutes = entry["off_minutes"]
-            require(type(minutes) is int and minutes == sum(entry["slots"]) * 30, "off_minutes", "MINUTES")
     for field in ("_monitor_watchdog", "_lapka_watchdog"):
         if field in state:
             record = mapping(state[field], field)
@@ -178,8 +191,7 @@ def validate_platform(history):
 def validate_state(state, *, allow_partial=False):
     mapping(state, "корінь")
     require(state, "порожній файл", "EMPTY")
-    validate_shared(state)
-    blocked = {}
+    blocked = validate_shared(state, allow_partial=allow_partial)
     platforms = {"Telegram": state}
     if "_viber" in state:
         platforms["Viber"] = state["_viber"]
@@ -190,7 +202,7 @@ def validate_state(state, *, allow_partial=False):
             if not allow_partial:
                 raise
             blocked[name] = str(error)
-    require(len(blocked) < len(platforms), "немає достовірної історії", "NO_VALID")
+    require(platforms.keys() - blocked.keys(), "немає достовірної історії", "NO_VALID")
     return blocked
 
 
@@ -234,6 +246,10 @@ def encode(value):
 def validate_update(before, state):
     blocked = validate_state(before, allow_partial=True)
     require(validate_state(state, allow_partial=True) == blocked, "зміна доступності історії", "AVAILABILITY")
+    if "Admin" in blocked:
+        def admin_fields(data):
+            return encode({k: data[k] for k in ADMIN_FIELDS if k in data})
+        require(admin_fields(before) == admin_fields(state), "ізольований моніторинг", "ADMIN")
     if "Viber" in blocked:
         require(encode(before["_viber"]) == encode(state["_viber"]), "ізольований Viber", "VIBER")
     if "Telegram" in blocked:

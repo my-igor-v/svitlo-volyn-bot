@@ -1581,7 +1581,9 @@ def run_group(started):
     if test_mode and ("Viber" if viber_test else "Telegram") in blocked:
         state = {}
     elif not test_mode:
-        errors.extend(f"{name}: історію ізольовано: {reason}" for name, reason in blocked.items())
+        errors.extend(f"{name}: історію ізольовано: {reason}" for name, reason in blocked.items() if name != "Admin")
+        if "Admin" in blocked:
+            diagnostic(f"{group} | Пошкоджено службову історію. Адміністративні перевірки пропущено.")
     timing = {}
     queue, operator = {}, {}
     lapka_error = None
@@ -2036,9 +2038,10 @@ def run_group(started):
                 observations[name.lower()] = "isolated"
 
             # Do not delay or spend the budget of a public delivery on private alerts.
-            if "Telegram" not in blocked:
-                io = AdminIO(deadline)
+            if "Telegram" not in blocked and "Admin" not in blocked:
+                io = None
                 try:
+                    io = AdminIO(deadline)
                     clock = lambda: datetime.now(KYIV).timestamp()
                     router = Router(state, persist, clock, io, send_admin, limit)
                     router.peer_limits = peer_state.get("_delivery_limits", {})
@@ -2046,19 +2049,23 @@ def run_group(started):
                     if shared_admin and observations.get("telegram") in ("token", "rate"):
                         router.unavailable.add("telegram")
                     if monitor_watchdog(state, now, heartbeat_age, monitor_status, persist, group):
-                        errors.append("Контроль монітора: службову доставку не підтверджено")
+                        diagnostic(f"{group} | Контроль монітора: службову доставку не підтверджено")
                     if lapka_watchdog(state, now, lapka_error, persist, group):
-                        errors.append("Контроль Лапки: службову доставку не підтверджено")
+                        diagnostic(f"{group} | Контроль Лапки: службову доставку не підтверджено")
                     cycle = int(os.environ.get("GITHUB_RUN_ID") or clock())
                     if observe(router, group, peer_state, observations,
                                {"telegram": token, "viber": viber_token}, cycle):
-                        errors.append("Контроль платформ: службову доставку не підтверджено")
+                        diagnostic(f"{group} | Контроль платформ: службову доставку не підтверджено")
                 except StateError:
                     raise
                 except Exception as error:
-                    errors.append(f"Контроль платформ: {type(error).__name__}")
+                    diagnostic(f"{group} | Контроль платформ: {type(error).__name__}")
                 finally:
-                    io.close()
+                    if io is not None:
+                        try:
+                            io.close()
+                        except (OSError, ValueError, RuntimeError) as error:
+                            diagnostic(f"{group} | Завершення службової перевірки: {type(error).__name__}")
             monitor_ok = (heartbeat_age is not None and heartbeat_age <= MAX_AGE_SECONDS
                           and all(entry.get("status") not in ("stale", "unknown")
                                   for entry in monitor_status.values()))

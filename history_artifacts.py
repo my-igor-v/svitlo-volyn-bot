@@ -38,8 +38,10 @@ EARLY = "Finish early reminders"
 PREPARE = "Prepare publication backup"
 UPLOAD = "Upload publication backup"
 SAVE = "Save publication history"
-READ_SECONDS = 25
-MAX_GETS = 40
+# A failed preflight adds one Jobs request to the next cycle. Allow the
+# existing five-page window, leaving 30 s of Sync's deadline for recovery.
+READ_SECONDS = 60
+MAX_GETS = 520
 
 
 class Incomplete(SyncError):
@@ -88,7 +90,7 @@ def observe_run(trace, run):
         pass
 
 
-def request(operation, url, **kwargs):
+def request(operation, url, *, client=requests, **kwargs):
     trace = _trace.get()
     start = monotonic()
     if trace is not None:
@@ -99,7 +101,7 @@ def request(operation, url, **kwargs):
             kwargs["timeout"] = min(remaining, 6)
         trace.update(api=operation, http=None, request_id=None, remaining=None, retry_after=None)
     try:
-        response = requests.get(url, **kwargs)
+        response = client.get(url, **kwargs)
         if trace is not None:
             headers = response.headers
             rid = headers.get("X-GitHub-Request-Id")
@@ -271,14 +273,16 @@ def verify(sync, raw, artifact, run, repo_id):
 
 
 class Actions:
-    def __init__(self, env):
+    def __init__(self, env, client=requests):
+        self.client = client
         self.url = "https://api.github.com/repos/" + production_context(env) + "/actions/"
         self.headers = {"Authorization": "Bearer " + env["GH_TOKEN"], "Accept": "application/vnd.github+json"}
 
     def get(self, path):
         operation = ("runs" if path.startswith("workflows/") else "jobs" if path.endswith("/jobs")
                      else "artifacts" if path.endswith("/artifacts") else "run")
-        response = request(operation, self.url + path, headers=self.headers, timeout=10, allow_redirects=False)
+        response = request(operation, self.url + path, client=self.client, headers=self.headers,
+                           timeout=10, allow_redirects=False)
         check(response.status_code == 200, "HTTP_GET")
         return response.json()
 
@@ -343,25 +347,28 @@ def before_delivery(sync, api, run, trace, repo_id, workflow_id):
     check(sync.oid("rev-parse", sha + ":" + WORKFLOW) ==
           sync.oid("rev-parse", "HEAD:" + WORKFLOW), "QUEUE_REVISION")
     jobs = first_jobs(api, run, trace)
-    evidence(not jobs or ({j["name"] for j in jobs} == {"publish", "test", "regression"}
-                          and all(j["status"] in WAITING and j["steps"] == []
-                                  and j["conclusion"] is None for j in jobs)), "QUEUE_JOBS")
+    evidence(all(j["steps"] == [] and (
+        (j["status"] in WAITING and j["conclusion"] is None)
+        or (j["name"] != "publish" and j["status"] == "completed" and j["conclusion"] == "skipped")
+    ) for j in jobs), "QUEUE_JOBS")
     trace["stage"] = "RUNS"
     detail = api.get(f"runs/{run['id']}")
     origin(detail, repo_id, workflow_id)
     evidence(all(detail[k] == run[k] for k in ("id", "run_number", "head_sha", "run_attempt",
-                                               "created_at", "status", "conclusion", "display_title"))
-             and detail["updated_at"] == run["updated_at"] == run["created_at"], "QUEUE_CHANGED")
+                                               "created_at", "conclusion", "display_title"))
+             and detail["status"] in WAITING, "QUEUE_CHANGED")
     trace["waiting"] = trace.get("waiting", 0) + 1
 
 
 def publication(api, run, trace):
     jobs = first_jobs(api, run, trace)
+    if not jobs and run["conclusion"] == "cancelled" and run["run_attempt"] == 1:
+        # Only a surrounding serialized job can prove this run never started.
+        return timestamp(run["created_at"]), timestamp(run["updated_at"]), "empty_cancel"
     matches = [job for job in jobs if job["name"] == "publish"]
     evidence(len(matches) == 1, "JOBS_MULTIPLE" if matches else "JOBS_MISSING")
-    evidence({j["name"] for j in jobs} == {"publish", "test", "regression"}
-             and all(j["status"] == "completed" and j["conclusion"] == "skipped"
-                     for j in jobs if j["name"] != "publish"), "JOBS_INCOMPLETE")
+    evidence(all(j["status"] == "completed" and j["conclusion"] == "skipped"
+                 for j in jobs if j["name"] != "publish"), "JOBS_INCOMPLETE")
     job = matches[0]
     evidence(job["status"] == "completed" and job["conclusion"] in
              ("success", "failure", "cancelled", "timed_out"), "JOB_STATUS")
@@ -370,16 +377,19 @@ def publication(api, run, trace):
     steps = job["steps"]
     evidence(isinstance(steps, list) and steps, "STEPS_EMPTY")
     statuses = {}
+    required = (CHECK, *GROUPS, EARLY, PREPARE, UPLOAD, SAVE)
     for step in steps:
         name = step["name"]
+        if name not in required:
+            continue
         evidence(name not in statuses and step["status"] == "completed"
                  and step["conclusion"] in ("success", "failure", "cancelled", "skipped"), "STEP_STATUS")
         statuses[name] = step["conclusion"]
-    required = (CHECK, *GROUPS, EARLY, PREPARE, UPLOAD, SAVE)
-    evidence(tuple(k for k in statuses if k in required) == required, "STEPS_INCOMPLETE")
+    core = (CHECK, *GROUPS, EARLY, SAVE)
+    evidence(tuple(k for k in statuses if k in core) == core, "STEPS_INCOMPLETE")
     attempted = any(statuses[name] != "skipped" for name in (*GROUPS, EARLY))
     if not attempted:
-        evidence(all(statuses[name] == "skipped" for name in (PREPARE, UPLOAD, SAVE)), "STEP_CONFLICT")
+        evidence(all(statuses.get(name, "skipped") == "skipped" for name in (PREPARE, UPLOAD, SAVE)), "STEP_CONFLICT")
         # A successful recovery deliberately skips both groups. It cannot by
         # itself prove that any earlier delivery has been saved.
         if statuses[CHECK] == "success" and job["conclusion"] == "success":
@@ -392,8 +402,9 @@ def publication(api, run, trace):
           "DELIVERY_UNCERTAIN")
     if statuses[SAVE] == "success":
         return start, end, "saved"
-    check(statuses[PREPARE] == "success", "PREPARE_FAILED")
-    check(statuses[UPLOAD] == "success", "UPLOAD_FAILED")
+    check(statuses.get(PREPARE) == "success", "PREPARE_FAILED")
+    check(statuses.get(UPLOAD) == "success", "UPLOAD_FAILED")
+    check(tuple(statuses) == required, "STEP_CONFLICT")
     return start, end, "backup"
 
 
@@ -415,6 +426,7 @@ def snapshot(sync, api, env, trace):
     repo_id, current_id = int(env["GITHUB_REPOSITORY_ID"]), int(env["GITHUB_RUN_ID"])
     prefix = "workflows/schedule.yml/runs?branch=main&event=workflow_dispatch&per_page=100&page="
     seen, pages = set(), []
+    ancestors, occupied, cancellations = set(), [], []
     boundary = pending = restored = None
     previous_number = total = None
     for page in range(1, 6):
@@ -439,6 +451,10 @@ def snapshot(sync, api, env, trace):
             evidence(current["status"] == "in_progress" and current["conclusion"] is None, "CURRENT_STATUS")
             evidence(TITLES.get(current["display_title"]) == env["RUN_MODE"], "MODE")
             sync.git("merge-base", "--is-ancestor", current["head_sha"], "HEAD")
+            ancestors.add(current["head_sha"])
+            if "JOB_STARTED_AT" in env:
+                occupied.append((datetime.fromtimestamp(int(env["JOB_STARTED_AT"]), timezone.utc),
+                                 datetime.now(timezone.utc), current["head_sha"]))
         for run in runs:
             trace["stage"] = "RUNS"
             n = run["run_number"]
@@ -464,12 +480,13 @@ def snapshot(sync, api, env, trace):
                 continue
             # A late dispatch exits nonzero. Its skipped delivery steps are
             # examined on subsequent runs, never treated as a saved boundary.
-            evidence(trace["found_current"], "COMPLETED_BEFORE_CURRENT"
+            cancelled = run["status"] == "completed" and run["conclusion"] == "cancelled"
+            evidence(trace["found_current"] or cancelled, "COMPLETED_BEFORE_CURRENT"
                      if run["status"] == "completed" else "BEFORE_CURRENT")
             evidence(run["status"] == "completed", "IN_PROGRESS" if run["status"] == "in_progress" else "STATUS")
             evidence(run["conclusion"] in ("success", "failure", "cancelled", "timed_out"), "RUN_RESULT")
             sha = run["head_sha"]
-            if title == "Svitlo Volyn":
+            if title == "Svitlo Volyn" and not cancelled:
                 if boundary is not None:
                     check(timestamp(run["updated_at"]) <= boundary[0], "ORDER_UNCERTAIN")
                     continue
@@ -479,8 +496,15 @@ def snapshot(sync, api, env, trace):
                          == LEGACY_WORKFLOW_REVISION, "REVISION")
                 boundary = (timestamp(run["created_at"]), timestamp(run["updated_at"]))
                 break
-            sync.git("merge-base", "--is-ancestor", sha, "HEAD")
+            if sha not in ancestors:
+                sync.git("merge-base", "--is-ancestor", sha, "HEAD")
+                ancestors.add(sha)
             start, end, result = publication(api, run, trace)
+            if result == "empty_cancel":
+                cancellations.append((start, end, sha))
+                continue
+            evidence(trace["found_current"], "COMPLETED_BEFORE_CURRENT")
+            occupied.append((start, end, sha))
             if "JOB_STARTED_AT" in env:
                 evidence(end.timestamp() <= int(env["JOB_STARTED_AT"]), "JOB_OVERLAP")
             if result in ("skip", "restored"):
@@ -499,9 +523,20 @@ def snapshot(sync, api, env, trace):
         raise SyncError("PAGE_LIMIT")
     evidence(trace["found_current"], "CURRENT")
     evidence(boundary is not None, "NO_BOUNDARY")
+    for created, cancelled_at, sha in cancellations:
+        evidence(any(start < created <= cancelled_at < end and owner == sha
+                     for start, end, owner in occupied), "CANCEL_UNPROVEN")
+        check(sync.oid("rev-parse", sha + ":" + WORKFLOW) ==
+              sync.oid("rev-parse", "HEAD:" + WORKFLOW), "QUEUE_REVISION")
+    trace["cancelled_before_start"] = len(cancellations)
     if len(pages) > 1:
+        def identity(page):
+            return [(r["id"], r["run_number"], r["head_sha"], r["run_attempt"], r["status"],
+                     r["conclusion"], r["display_title"], r["created_at"],
+                     r["updated_at"] if r["status"] == "completed" else None)
+                    for r in page["workflow_runs"]]
         for i, prior in enumerate(pages, 1):
-            evidence(api.get(prefix + str(i)) == prior, "PAGE_CHANGED")
+            evidence(identity(api.get(prefix + str(i))) == identity(prior), "PAGE_CHANGED")
     if pending:
         observe_run(trace, pending)
         changes = read_backup(sync, api, pending, trace, repo_id)
@@ -580,7 +615,8 @@ def execute(command, env):
             output = f"changed={str(changed).lower()}"
         else:
             check(command == "recover", "COMMAND")
-            restored = recover(sync, Actions(env), env)
+            with requests.Session() as client:
+                restored = recover(sync, Actions(env, client), env)
             if restored:
                 print("Історію відновлено. Публікації у цьому запуску пропущено.")
             output = "production=true\nready=" + str(not restored).lower()

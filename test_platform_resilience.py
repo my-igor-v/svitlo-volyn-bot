@@ -251,8 +251,20 @@ class ResilienceTests(unittest.TestCase):
             for failure in (None, {"ok": 1}, RuntimeError("secret-detail")):
                 state = {}
                 result = self.cycle(group, state, ENV, "admin", failure, "admin")
-                self.assertEqual(result, (1, ["tg", "vb", "admin"]))
+                self.assertEqual(result, (0, ["tg", "vb", "admin"]))
                 self.assertEqual(state["_monitor_watchdog"]["reported_via"], "github")
+
+    def test_monitor_failure_after_schedule(self):
+        for group in bot.SUPPORTED_GROUPS:
+            state = {DAY: [0]*48, "_viber": {DAY: [0]*48}}
+            with patch("bot.monitor_watchdog", side_effect=RuntimeError("secret-detail")) as monitor:
+                self.assertEqual(self.cycle(group, state, ENV, event="photo"), (0, ["tg", "vb"]))
+                self.assertEqual(self.cycle(group, state, ENV, event="photo"), (0, []))
+                self.assertEqual(monitor.call_count, 2)
+            with patch("bot.monitor_watchdog", side_effect=bot.StateError("write")):
+                code, calls = self.cycle(group, state, ENV, event="photo")
+                self.assertIn("Публікації зупинено: write", code)
+                self.assertEqual(calls, [])
 
     def test_shared_telegram_cooldown(self):
         for first, second in (("3.1", "5.1"), ("5.1", "3.1")):

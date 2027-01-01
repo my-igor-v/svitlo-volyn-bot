@@ -2,7 +2,7 @@ import json
 import os
 import shutil
 import sys
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -117,7 +117,7 @@ class StorageTests(unittest.TestCase):
             bot.save_state(data, self.path)
         self.assertEqual(self.path.read_bytes(), b"external")
 
-    def cycle(self, fail=False):
+    def cycle(self, fail=False, *, success=False):
         calls = []
         def send(*args, **kwargs):
             calls.append(args[1])
@@ -139,10 +139,33 @@ class StorageTests(unittest.TestCase):
             patch("requests.sessions.Session.request", side_effect=AssertionError),
             patch("state_storage.os.fsync", side_effect=OSError if fail else None),
             redirect_stdout(StringIO()),
-            self.assertRaises(SystemExit),
+            nullcontext() if success else self.assertRaises(SystemExit),
         ):
             bot.main()
         return calls
+
+    def test_admin_isolation_persists_across_merge_and_backup(self):
+        from history_artifacts import apply_delta, delta
+        from state_sync import merge_state
+        from state_storage import ADMIN_FIELDS
+        for field in ADMIN_FIELDS:
+            with self.subTest(field=field):
+                base = {"_emergency": False, "_viber": {"_emergency": False}, field: ["broken"]}
+                self.write(base)
+                with patch("bot.monitor_watchdog") as monitor:
+                    self.assertEqual(self.cycle(success=True), ["telegram", "telegram", "first", "first"])
+                    monitor.assert_not_called()
+                    self.assertEqual(self.cycle(success=True), [])
+                local = bot.load_state(self.path)
+                self.assertEqual(local.blocked, {"Admin": "ST_ADMIN"})
+                self.assertEqual(local[field], base[field])
+                self.assertEqual(merge_state(base, local, base)[field], base[field])
+                self.assertEqual(apply_delta(base, delta(base, local))[field], base[field])
+                local[field] = ["changed"]
+                with self.assertRaises(StateError):
+                    bot.save_state(local, self.path)
+        with self.assertRaises(StateError):
+            validate_state({"_emergency": 1, "_admin_methods": []}, allow_partial=True)
 
     def test_platform_isolation(self):
         for invalid in (None, [], {"_emergency": 1}, {DAY: [0]}):
